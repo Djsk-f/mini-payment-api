@@ -7,6 +7,7 @@ import {
 } from '@playwright/test';
 import { randomUUID } from 'crypto';
 import {
+  ADMIN_EMAIL,
   ADMIN_NAME,
   BalanceResponse,
   LoginResponse,
@@ -35,10 +36,14 @@ test.describe('Parcours paiement de bout en bout', () => {
   let token: string;
   let refreshToken: string;
   const tokens = new Map<string, TokenResponse>();
-  // suffixe de run : la DB peut persister (reuseExistingServer) et le nom
-  // n'est pas unique — login trouverait un user d'un run précédent
+  // suffixe de run : email unique entre runs (login = email, pas le name)
   const runId = randomUUID().slice(0, 8);
   const uname = (base: string): string => `${base} ${runId}`;
+  const emailOf = (label: string): string =>
+    `${label
+      .toLowerCase()
+      .replace(/[^a-z0-9]+/g, '-')
+      .replace(/^-|-$/g, '')}-${runId}@test.local`;
 
   const authFor = (label: string): Record<string, string> => {
     const t = tokens.get(label);
@@ -51,20 +56,21 @@ test.describe('Parcours paiement de bout en bout', () => {
     name: string,
     password: string,
     initialBalance: string | number = 0,
+    email?: string,
   ): Promise<RegisterResponse> => {
     const res = await api.post('/auth/register', {
-      data: { name, password, initialBalance },
+      data: { email: email ?? emailOf(name), name, password, initialBalance },
     });
     expect(res.status()).toBe(201);
     return readJson<RegisterResponse>(res);
   };
 
   const login = async (
-    name: string,
+    email: string,
     password: string,
   ): Promise<TokenResponse> => {
     const loginRes = await api.post('/auth/login', {
-      data: { name, password },
+      data: { email, password },
     });
     expect(loginRes.status()).toBe(200);
     const loginBody = await readJson<LoginResponse>(loginRes);
@@ -80,16 +86,16 @@ test.describe('Parcours paiement de bout en bout', () => {
   test.beforeAll(async () => {
     api = await request.newContext({ baseURL: 'http://localhost:3000' });
     const tester = uname('PW Tester');
-    await register(tester, TEST_PASSWORD, 0);
-    const tokens0 = await login(tester, TEST_PASSWORD);
+    const testerEmail = emailOf(tester);
+    await register(tester, TEST_PASSWORD, 0, testerEmail);
+    const tokens0 = await login(testerEmail, TEST_PASSWORD);
     token = tokens0.accessToken;
     refreshToken = tokens0.refreshToken;
     tokens.set(tester, tokens0);
 
-    // admin : nom stable pour ADMIN_USER_NAMES, mais le login doit tomber
-    // sur le user de CE run → on crée uniquement s'il n'existe pas encore
+    // admin : email stable pour ADMIN_USER_EMAILS — login ou create si absent
     const adminLogin = await api.post('/auth/login', {
-      data: { name: ADMIN_NAME, password: TEST_PASSWORD },
+      data: { email: ADMIN_EMAIL, password: TEST_PASSWORD },
     });
     if (adminLogin.status() === 200) {
       const body = await readJson<LoginResponse>(adminLogin);
@@ -99,8 +105,8 @@ test.describe('Parcours paiement de bout en bout', () => {
       expect(verify.status()).toBe(200);
       tokens.set(ADMIN_NAME, await readJson<TokenResponse>(verify));
     } else {
-      await register(ADMIN_NAME, TEST_PASSWORD, 0);
-      tokens.set(ADMIN_NAME, await login(ADMIN_NAME, TEST_PASSWORD));
+      await register(ADMIN_NAME, TEST_PASSWORD, 0, ADMIN_EMAIL);
+      tokens.set(ADMIN_NAME, await login(ADMIN_EMAIL, TEST_PASSWORD));
     }
   });
 
@@ -113,8 +119,9 @@ test.describe('Parcours paiement de bout en bout', () => {
     initialBalance: string | number,
   ): Promise<{ id: string; label: string }> => {
     const label = uname(base);
-    const user = await register(label, TEST_PASSWORD, initialBalance);
-    tokens.set(label, await login(label, TEST_PASSWORD));
+    const email = emailOf(label);
+    const user = await register(label, TEST_PASSWORD, initialBalance, email);
+    tokens.set(label, await login(email, TEST_PASSWORD));
     return { id: user.id, label };
   };
 
@@ -409,6 +416,7 @@ test.describe('Parcours paiement de bout en bout', () => {
     const forbidden = await api.post('/users', {
       headers: authFor(alice.label),
       data: {
+        email: `pw-hacker-${runId}@test.local`,
         name: `PW Hacker ${runId}`,
         password: TEST_PASSWORD,
         initialBalance: 1,
@@ -419,6 +427,7 @@ test.describe('Parcours paiement de bout en bout', () => {
     const created = await api.post('/users', {
       headers: authFor(ADMIN_NAME),
       data: {
+        email: `pw-by-admin-${runId}@test.local`,
         name: `PW ByAdmin ${runId}`,
         password: TEST_PASSWORD,
         initialBalance: 42,

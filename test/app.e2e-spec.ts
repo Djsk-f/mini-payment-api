@@ -6,6 +6,7 @@ import type { Server } from 'node:http';
 import { DataSource } from 'typeorm';
 import { AppModule } from '../src/app.module';
 import {
+  ADMIN_EMAIL,
   ADMIN_NAME,
   BalanceResponse,
   LoginResponse,
@@ -23,10 +24,15 @@ describe('Mini Payment API (e2e)', () => {
   let token: string;
   let refreshToken: string;
   let server: Server;
-  // suffixe de run : le nom n'est pas unique en base, login trouverait
-  // le user d'un run précédent si on réutilise la même DB
+  // suffixe de run : email unique entre runs (name non unique, login = email)
   const runId = randomUUID().slice(0, 8);
   const uname = (base: string): string => `${base} ${runId}`;
+  // email dérivé du label — jamais d'espace, unique par run
+  const emailOf = (label: string): string =>
+    `${label
+      .toLowerCase()
+      .replace(/[^a-z0-9]+/g, '-')
+      .replace(/^-|-$/g, '')}-${runId}@test.local`;
 
   // tokens nominatifs pour les tests d'isolation
   const tokens = new Map<string, TokenResponse>();
@@ -40,22 +46,23 @@ describe('Mini Payment API (e2e)', () => {
     name: string,
     password: string,
     initialBalance: string | number = 0,
+    email?: string,
   ): Promise<RegisterResponse> => {
     const res = await request(server)
       .post('/auth/register')
-      .send({ name, password, initialBalance })
+      .send({ email: email ?? emailOf(name), name, password, initialBalance })
       .expect(201);
     return res.body as RegisterResponse;
   };
 
-  // login → OTP (devOtp) → verify → tokens
+  // login par email → OTP (devOtp) → verify → tokens
   const login = async (
-    name: string,
+    email: string,
     password: string,
   ): Promise<TokenResponse> => {
     const loginRes = await request(server)
       .post('/auth/login')
-      .send({ name, password })
+      .send({ email, password })
       .expect(200);
     const loginBody = loginRes.body as LoginResponse;
     expect(loginBody.devOtp).toBeDefined();
@@ -70,12 +77,13 @@ describe('Mini Payment API (e2e)', () => {
   const createUser = async (
     base: string,
     initialBalance: string | number,
-  ): Promise<RegisterResponse & { label: string }> => {
+  ): Promise<RegisterResponse & { label: string; email: string }> => {
     const label = uname(base);
-    const user = await register(label, TEST_PASSWORD, initialBalance);
-    const t = await login(label, TEST_PASSWORD);
+    const email = emailOf(label);
+    const user = await register(label, TEST_PASSWORD, initialBalance, email);
+    const t = await login(email, TEST_PASSWORD);
     tokens.set(label, t);
-    return { ...user, label };
+    return { ...user, label, email };
   };
 
   const balance = async (userId: string, actor: string): Promise<string> => {
@@ -126,7 +134,7 @@ describe('Mini Payment API (e2e)', () => {
 
   beforeAll(async () => {
     // doit être posé avant la création des users (rôle resolveRole)
-    process.env.ADMIN_USER_NAMES = ADMIN_NAME;
+    process.env.ADMIN_USER_EMAILS = ADMIN_EMAIL;
 
     const moduleFixture: TestingModule = await Test.createTestingModule({
       imports: [AppModule],
@@ -136,19 +144,20 @@ describe('Mini Payment API (e2e)', () => {
     await app.init();
     server = app.getHttpServer() as Server;
 
-    // base propre : évite les collisions de noms entre runs Jest
+    // base propre : évite les collisions d'emails entre runs Jest
     const ds = app.get(DataSource);
     await ds.query('TRUNCATE payments, users CASCADE');
 
     const testerLabel = uname('Tester');
-    await register(testerLabel, TEST_PASSWORD, 0);
-    const t = await login(testerLabel, TEST_PASSWORD);
+    const testerEmail = emailOf(testerLabel);
+    await register(testerLabel, TEST_PASSWORD, 0, testerEmail);
+    const t = await login(testerEmail, TEST_PASSWORD);
     token = t.accessToken;
     refreshToken = t.refreshToken;
     tokens.set(testerLabel, t);
 
-    await register(ADMIN_NAME, TEST_PASSWORD, 0);
-    tokens.set(ADMIN_NAME, await login(ADMIN_NAME, TEST_PASSWORD));
+    await register(ADMIN_NAME, TEST_PASSWORD, 0, ADMIN_EMAIL);
+    tokens.set(ADMIN_NAME, await login(ADMIN_EMAIL, TEST_PASSWORD));
   });
 
   afterAll(async () => {
@@ -159,14 +168,14 @@ describe('Mini Payment API (e2e)', () => {
     it('login avec mauvais mot de passe → 401', async () => {
       await request(server)
         .post('/auth/login')
-        .send({ name: uname('Tester'), password: 'WrongPass1' })
+        .send({ email: emailOf(uname('Tester')), password: 'WrongPass1' })
         .expect(401);
     });
 
     it('verify-otp avec OTP incorrect → 401', async () => {
       const loginRes = await request(server)
         .post('/auth/login')
-        .send({ name: uname('Tester'), password: TEST_PASSWORD })
+        .send({ email: emailOf(uname('Tester')), password: TEST_PASSWORD })
         .expect(200);
       const loginBody = loginRes.body as LoginResponse;
 
@@ -201,11 +210,29 @@ describe('Mini Payment API (e2e)', () => {
       expect(body.accessToken).not.toBe(token);
     });
 
-    it('register sans mot de passe → 400', async () => {
+    it('register sans email ni mot de passe → 400', async () => {
       await request(server)
         .post('/auth/register')
         .send({ name: 'NoPass' })
         .expect(400);
+    });
+
+    it('même name + emails différents → 201 ; email déjà pris → 409', async () => {
+      const dup = uname('DupName');
+      const e1 = `dup1-${runId}@test.local`;
+      const e2 = `dup2-${runId}@test.local`;
+
+      const r1 = await register(dup, TEST_PASSWORD, 0, e1);
+      expect(r1.email).toBe(e1);
+      const r2 = await register(dup, TEST_PASSWORD, 0, e2);
+      expect(r2.email).toBe(e2);
+      expect(r1.id).not.toBe(r2.id);
+
+      // email déjà utilisé → 409 (clé unique)
+      await request(server)
+        .post('/auth/register')
+        .send({ email: e1, name: 'AutrePseudo', password: TEST_PASSWORD })
+        .expect(409);
     });
 
     it('un refresh token ne protège pas les routes (401)', async () => {
@@ -593,6 +620,7 @@ describe('Mini Payment API (e2e)', () => {
         .post('/users')
         .set(authFor(aliceLabel))
         .send({
+          email: `hacker-${runId}@test.local`,
           name: 'Hacker',
           password: TEST_PASSWORD,
           initialBalance: 999999,
@@ -605,6 +633,7 @@ describe('Mini Payment API (e2e)', () => {
         .post('/users')
         .set(authFor(ADMIN_NAME))
         .send({
+          email: `created-by-admin-${runId}@test.local`,
           name: 'CreatedByAdmin',
           password: TEST_PASSWORD,
           initialBalance: 12345,
@@ -613,6 +642,7 @@ describe('Mini Payment API (e2e)', () => {
       const body = res.body as RegisterResponse;
       expect(body.balance).toBe('12345');
       expect(body.role).toBe('USER');
+      expect(body.email).toBe(`created-by-admin-${runId}@test.local`);
     });
 
     it('un userId dans le body de POST /payments est rejeté (whitelist)', async () => {

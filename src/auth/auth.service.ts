@@ -37,7 +37,7 @@ export class AuthService {
 
   // étape 1 : mot de passe OK → OTP généré (challengeId + OTP)
   async login(dto: LoginDto): Promise<LoginResponse> {
-    const user = await this.usersService.findByNameWithPassword(dto.name);
+    const user = await this.usersService.findByEmailWithPassword(dto.email);
     if (
       !user ||
       !(await this.usersService.verifyPassword(user, dto.password))

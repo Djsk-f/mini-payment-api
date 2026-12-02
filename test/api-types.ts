@@ -1,6 +1,7 @@
 // formes de réponses HTTP partagées entre les tests Jest et Playwright
 export interface RegisterResponse {
   id: string;
+  email: string;
   name: string;
   balance: string;
   role?: string;
@@ -40,5 +41,6 @@ export interface PaymentResponse {
 
 export const TEST_PASSWORD = 'Password1';
 export const TEST_WEBHOOK_SECRET = 'local-webhook-secret';
-// nom réservé via ADMIN_USER_NAMES pour les tests admin
+// email admin stable via ADMIN_USER_EMAILS (le name reste un pseudo)
 export const ADMIN_NAME = 'RootAdmin';
+export const ADMIN_EMAIL = 'root@admin.local';

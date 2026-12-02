@@ -1,11 +1,24 @@
 import { ApiProperty, ApiPropertyOptional } from '@nestjs/swagger';
 import { Transform } from 'class-transformer';
-import { IsNotEmpty, IsOptional, IsString, Matches } from 'class-validator';
+import {
+  IsEmail,
+  IsNotEmpty,
+  IsOptional,
+  IsString,
+  Matches,
+} from 'class-validator';
 
 export class CreateUserDto {
   @ApiProperty({
+    example: 'alice@example.com',
+    description: 'Email unique — identifiant de login',
+  })
+  @IsEmail()
+  email: string;
+
+  @ApiProperty({
     example: 'alice',
-    description: "Nom d'utilisateur unique pour le login",
+    description: "Pseudo d'affichage (non unique)",
   })
   @IsString()
   @IsNotEmpty()

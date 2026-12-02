@@ -13,13 +13,13 @@ import { CreateUserDto } from './dto/create-user.dto';
 import { UserRole } from './enums';
 import { User } from './entities/user.entity';
 
-// noms déclarés dans ADMIN_USER_NAMES (CSV) → rôle ADMIN à la création
-function resolveRole(name: string): UserRole {
-  const admins = (process.env.ADMIN_USER_NAMES ?? '')
+// emails listés dans ADMIN_USER_EMAILS (CSV) → rôle ADMIN à la création
+function resolveRole(email: string): UserRole {
+  const admins = (process.env.ADMIN_USER_EMAILS ?? '')
     .split(',')
-    .map((entry) => entry.trim())
+    .map((entry) => entry.trim().toLowerCase())
     .filter(Boolean);
-  return admins.includes(name) ? UserRole.Admin : UserRole.User;
+  return admins.includes(email.toLowerCase()) ? UserRole.Admin : UserRole.User;
 }
 
 @Injectable()
@@ -33,20 +33,23 @@ export class UsersService {
 
   async create(dto: CreateUserDto): Promise<User> {
     const passwordHash = await bcrypt.hash(dto.password, BCRYPT_ROUNDS);
-    const role = resolveRole(dto.name);
+    const email = dto.email.toLowerCase();
+    const role = resolveRole(email);
     try {
       const saved = await this.usersRepository.save({
+        email,
         name: dto.name,
         balance: dto.initialBalance ?? '0',
         role,
         passwordHash,
       });
       this.logger.log(
-        `utilisateur créé id=${saved.id} solde=${saved.balance} role=${saved.role}`,
+        `utilisateur créé id=${saved.id} email=${saved.email} solde=${saved.balance} role=${saved.role}`,
       );
       // jamais de passwordHash dans la réponse
       return {
         id: saved.id,
+        email: saved.email,
         name: saved.name,
         balance: saved.balance,
         role: saved.role,
@@ -54,7 +57,7 @@ export class UsersService {
       };
     } catch (err) {
       if (isUniqueViolation(err)) {
-        throw new ConflictException('Utilisateur déjà existant');
+        throw new ConflictException('Un compte existe déjà avec cet email');
       }
       throw err;
     }
@@ -67,11 +70,12 @@ export class UsersService {
   }
 
   // seul point qui charge passwordHash (select: false sur la colonne)
-  async findByNameWithPassword(name: string): Promise<User | null> {
+  async findByEmailWithPassword(email: string): Promise<User | null> {
     return this.usersRepository.findOne({
-      where: { name },
+      where: { email: email.toLowerCase() },
       select: {
         id: true,
+        email: true,
         name: true,
         balance: true,
         role: true,

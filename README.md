@@ -41,7 +41,7 @@ src/
 - **Cycle de vie des paiements** : `PENDING → PROCESSING → COMPLETED | FAILED | CANCELLED`. La création enregistre en `PENDING` (aucun débit) ; le **débit n'a lieu qu'au passage à `COMPLETED`**, déclenché par un webhook opérateur. Chaque transition est validée par une machine à états (les statuts finaux `COMPLETED`/`FAILED`/`CANCELLED` sont verrouillés) et horodatée dans `statusHistory` (`{ status, changedAt, reason }`).
 - **Webhook simulé** : `POST /payments/webhook` reçoit `{ reference, status, reason }` et simule le retour d'un agrégateur. Route protégée uniquement par le header `x-webhook-secret` comparé à `WEBHOOK_SECRET` (défaut local `local-webhook-secret`, comparaison à temps constant) — pas de JWT.
 - **BIGINT pour les montants** : `balance` et `amount` sont des `BIGINT` PostgreSQL représentés en **`string`** côté TypeScript/JSON — aucune perte de précision au-delà de `Number.MAX_SAFE_INTEGER`. L'arithmétique (comparaison, débit) utilise `BigInt`. Validation stricte : entiers positifs (`/^[1-9]\d*$/`), aucun float.
-- **Autorisations (JWT)** : l'identité du propriétaire vient **toujours du JWT** (`userId` absent du body — un champ supplémentaire est rejeté en 400). Chaque utilisateur a un rôle `USER` ou `ADMIN` (noms dans `ADMIN_USER_NAMES` → `ADMIN` à l'inscription). `assertOwnerOrAdmin` sur solde / historique / détail de paiement ; `POST /users` réservé aux admin.
+- **Autorisations (JWT)** : l'identité du propriétaire vient **toujours du JWT** (`userId` absent du body — un champ supplémentaire est rejeté en 400). Chaque utilisateur a un rôle `USER` ou `ADMIN` (emails dans `ADMIN_USER_EMAILS` → `ADMIN` à l'inscription). `assertOwnerOrAdmin` sur solde / historique / détail de paiement ; `POST /users` réservé aux admin. **`email` = clé unique de login** (UNIQUE en base) ; `name` = pseudo d'affichage non unique.
 - **Idempotence (`Idempotency-Key`)** : chaque `POST /payments` exige ce header. Même clé + mêmes params (user, montant) → paiement initial sans second débit ; même clé + params différents → **409 Conflict**. Contrainte unique en base + re-vérification en cas de course.
 - **Concurrence (`SELECT ... FOR UPDATE`)** : chaque paiement ouvre une transaction avec un verrou pessimiste sur la ligne utilisateur. Deux débits simultanés sur un solde insuffisant ne peuvent pas se chevaucher — l'un passe, l'autre échoue en 400.
 - **Atomicité / rollback** : `withTransaction` connecte et démarre la transaction dans le `try` ; toute erreur → rollback si la transaction est active (erreur de rollback/release loguée sans masquer l'erreur originale) puis `release()`. `simulateError: true` déclenche ce chemin — **refusé en 400 si `NODE_ENV=production`**.
@@ -98,17 +98,17 @@ Toutes les routes sauf `/auth/*` et `/payments/webhook` exigent `Authorization: 
 ## Exemples curl
 
 ```bash
-# 1. S'inscrire (mot de passe : min. 8 caractères, au moins 1 lettre + 1 chiffre)
+# 1. S'inscrire (email unique = clé de login ; name = pseudo non unique)
 curl -s -X POST http://localhost:3000/auth/register \
   -H "Content-Type: application/json" \
-  -d '{"name":"Alice","password":"Password1","initialBalance":100000}'
-# → { "id": "...", "name": "Alice", "balance": "100000", "role": "USER", ... }
+  -d '{"email":"alice@example.com","name":"Alice","password":"Password1","initialBalance":100000}'
+# → { "id": "...", "email": "alice@example.com", "name": "Alice", "balance": "100000", "role": "USER", ... }
 
-# 2. Login étape 1 : mot de passe → challengeId + OTP
+# 2. Login étape 1 : email + mot de passe → challengeId + OTP
 #    (hors production, devOtp est renvoyé dans la réponse)
 LOGIN=$(curl -s -X POST http://localhost:3000/auth/login \
   -H "Content-Type: application/json" \
-  -d '{"name":"Alice","password":"Password1"}')
+  -d '{"email":"alice@example.com","password":"Password1"}')
 CHALLENGE=$(echo "$LOGIN" | jq -r .challengeId)
 OTP=$(echo "$LOGIN" | jq -r .devOtp)
 

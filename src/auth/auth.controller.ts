@@ -27,10 +27,12 @@ export class AuthController {
       'Ensuite : POST /auth/login → verify-otp pour obtenir le JWT.',
   })
   @ApiCreatedResponse({
-    description: 'Compte créé — copiez `id` pour les routes /users/{id}/…',
+    description:
+      'Compte créé — copiez `id` pour les routes /users/{id}/… ; login via `email`',
     schema: {
       example: {
         id: '4f8a1b2c-4d5e-6f70-8192-a3b4c5d6e7f8',
+        email: 'alice@example.com',
         name: 'alice',
         balance: '100000',
         role: 'USER',
