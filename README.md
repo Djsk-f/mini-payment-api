@@ -36,7 +36,7 @@ src/
 - **Authentification 2FA (mot de passe + OTP)** :
   1. `POST /auth/register` crée l'utilisateur avec un mot de passe haché (**bcrypt**, coût 10).
   2. `POST /auth/login` vérifie le mot de passe puis génère un **OTP à 6 chiffres** (expiration 10 min, 5 tentatives max, à usage unique). L'OTP est haché en base ; hors production il est retourné dans `devOtp` pour les tests.
-  3. `POST /auth/verify-otp` échange l'OTP contre un **accessToken** (15 min) et un **refreshToken** (7 j).
+  3. `POST /auth/verify-otp` échange l'OTP contre un **userId**, un **accessToken** (15 min) et un **refreshToken** (7 j).
   4. `POST /auth/refresh` renouvelle les tokens — un accessToken ne peut jamais servir de refreshToken (`type: 'refresh'` exigé, et inversement via la strategy JWT).
 - **Cycle de vie des paiements** : `PENDING → PROCESSING → COMPLETED | FAILED | CANCELLED`. La création enregistre en `PENDING` (aucun débit) ; le **débit n'a lieu qu'au passage à `COMPLETED`**, déclenché par un webhook opérateur. Chaque transition est validée par une machine à états (les statuts finaux `COMPLETED`/`FAILED`/`CANCELLED` sont verrouillés) et horodatée dans `statusHistory` (`{ status, changedAt, reason }`).
 - **Webhook simulé** : `POST /payments/webhook` reçoit `{ reference, status, reason }` et simule le retour d'un agrégateur. Route protégée uniquement par le header `x-webhook-secret` comparé à `WEBHOOK_SECRET` (défaut local `local-webhook-secret`, comparaison à temps constant) — pas de JWT.
@@ -84,7 +84,7 @@ npm run test:playwright
 |---|---|---|
 | `POST` | `/auth/register` | Inscription : crée un utilisateur avec son mot de passe |
 | `POST` | `/auth/login` | Étape 1 2FA : vérifie le mot de passe, génère un OTP |
-| `POST` | `/auth/verify-otp` | Étape 2 2FA : vérifie l'OTP, délivre accessToken + refreshToken |
+| `POST` | `/auth/verify-otp` | Étape 2 2FA : vérifie l'OTP, délivre userId + accessToken + refreshToken |
 | `POST` | `/auth/refresh` | Échange un refreshToken contre de nouveaux tokens |
 | `POST` | `/users` | Crée un utilisateur (**admin uniquement**) |
 | `GET` | `/users/:id/balance` | Solde (propriétaire ou admin) |

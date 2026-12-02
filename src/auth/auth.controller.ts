@@ -72,16 +72,18 @@ export class AuthController {
   @HttpCode(HttpStatus.OK)
   @ApiTags('2. Authentification')
   @ApiOperation({
-    summary: 'Étape 2b — OTP → accessToken + refreshToken',
+    summary: 'Étape 2b — OTP → accessToken + refreshToken + userId',
     description:
       'Body : challengeId + devOtp (de l’étape login). ' +
-      'Réponse : **accessToken** → bouton Authorize (sans préfixe Bearer) ; ' +
-      'refreshToken pour POST /auth/refresh. Sans Authorize, les routes 🔒 renvoient 401.',
+      'Réponse : **userId** (pour `/users/{id}/…`), **accessToken** → bouton Authorize ' +
+      '(sans préfixe Bearer), refreshToken pour POST /auth/refresh. ' +
+      'Sans Authorize, les routes 🔒 renvoient 401.',
   })
   @ApiOkResponse({
-    description: 'Tokens JWT — collez accessToken dans Authorize',
+    description: 'userId + tokens JWT — collez accessToken dans Authorize',
     schema: {
       example: {
+        userId: '4f8a1b2c-4d5e-6f70-8192-a3b4c5d6e7f8',
         accessToken:
           'eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiI0ZjhhLTFiMmMtNGQ1ZS…',
         refreshToken:
@@ -100,8 +102,21 @@ export class AuthController {
   @ApiOperation({
     summary: 'Étape 2c — Renouveler les tokens',
     description:
-      'Échange un refreshToken contre de nouveaux tokens. ' +
+      'Échange un refreshToken contre de nouveaux tokens (userId + accessToken + refreshToken). ' +
       'Un accessToken ne peut pas servir de refreshToken (et inversement).',
+  })
+  @ApiOkResponse({
+    description: 'Nouveaux tokens + userId',
+    schema: {
+      example: {
+        userId: '4f8a1b2c-4d5e-6f70-8192-a3b4c5d6e7f8',
+        accessToken:
+          'eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiI0ZjhhLTFiMmMtNGQ1ZS…',
+        refreshToken:
+          'eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiI0ZjhhLTFiMmMtNGQ1ZS…',
+        tokenType: 'Bearer',
+      },
+    },
   })
   refresh(@Body() dto: RefreshDto) {
     return this.authService.refresh(dto.refreshToken);

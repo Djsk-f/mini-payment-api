@@ -18,6 +18,7 @@ export interface LoginResponse {
 }
 
 export interface TokenResponse {
+  userId: string;
   accessToken: string;
   refreshToken: string;
   tokenType: 'Bearer';
@@ -101,6 +102,6 @@ export class AuthService {
         { expiresIn: REFRESH_TOKEN_TTL },
       ),
     ]);
-    return { accessToken, refreshToken, tokenType: 'Bearer' };
+    return { userId: user.id, accessToken, refreshToken, tokenType: 'Bearer' };
   }
 }

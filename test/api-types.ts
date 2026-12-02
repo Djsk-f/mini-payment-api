@@ -14,6 +14,7 @@ export interface LoginResponse {
 }
 
 export interface TokenResponse {
+  userId?: string;
   accessToken: string;
   refreshToken: string;
   tokenType: string;
