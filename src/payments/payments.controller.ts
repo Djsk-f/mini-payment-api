@@ -38,11 +38,11 @@ export class PaymentsController {
   @ApiOperation({
     summary: 'Créer un paiement en PENDING (aucun débit)',
     description:
-      "Le payeur est toujours l'utilisateur du JWT (pas de userId dans le body). " +
-      'Header Idempotency-Key obligatoire : même clé + mêmes params → même paiement ; ' +
-      'même clé + params différents → 409. ' +
-      'Le débit a lieu plus tard via POST /payments/webhook (COMPLETED). ' +
-      'Scénario solde insuffisant : créez un montant > solde, puis webhook COMPLETED → 400.',
+      '🔒 Authorize (le payeur = utilisateur du JWT, pas de userId dans le body). ' +
+      'Header **Idempotency-Key** obligatoire : ' +
+      'même clé + mêmes params → même paiement ; params différents → **409**. ' +
+      'Débit plus tard via webhook COMPLETED. ' +
+      'Solde insuffisant : montant > solde, puis webhook COMPLETED → **400**.',
   })
   @ApiHeader({
     name: 'Idempotency-Key',
@@ -77,10 +77,10 @@ export class PaymentsController {
   @ApiOperation({
     summary: 'Webhook opérateur : transition de statut (débit si COMPLETED)',
     description:
-      'Sans JWT — seulement le header x-webhook-secret. ' +
+      'Pas de JWT — seulement **x-webhook-secret** (`local-webhook-secret`). ' +
       'Enchaînez PENDING → PROCESSING (optionnel) → COMPLETED pour débiter. ' +
       'FAILED / CANCELLED finalisent sans débit. ' +
-      'Statut final déjà atteint → 400. Solde insuffisant au COMPLETED → 400, ' +
+      'Déjà finalisé → 400. Solde insuffisant au COMPLETED → 400, ' +
       'statut et solde inchangés. Référence inconnue → 404.',
   })
   webhook(@Body() dto: WebhookPaymentDto) {
@@ -98,13 +98,14 @@ export class PaymentsController {
   @ApiOperation({
     summary: 'Consulter un paiement : statut actuel + historique',
     description:
-      'Retourne reference, amount, status, statusHistory [{status, changedAt, reason}]. ' +
+      '🔒 Authorize. `reference` = champ reference de POST /payments (ex. PAY-A1B2C3D4). ' +
+      'Réponse : amount, status, statusHistory [{status, changedAt, reason}]. ' +
       'Propriétaire ou admin — 403 sinon.',
   })
   @ApiParam({
     name: 'reference',
     example: 'PAY-A1B2C3D4',
-    description: 'Référence du paiement (créée à POST /payments)',
+    description: 'Référence renvoyée par POST /payments',
   })
   async findByReference(
     @Param('reference') reference: string,

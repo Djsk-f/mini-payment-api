@@ -11,6 +11,7 @@ import {
 } from '@nestjs/common';
 import {
   ApiBearerAuth,
+  ApiOkResponse,
   ApiOperation,
   ApiParam,
   ApiTags,
@@ -49,15 +50,29 @@ export class UsersController {
   @Get(':id/balance')
   @ApiTags('3. Profil et solde')
   @ApiOperation({
-    summary: 'Consulter le solde d un utilisateur',
+    summary: 'Consulter son propre solde',
     description:
-      'Retourne { userId, balance }. Propriétaire (JWT) ou admin uniquement — ' +
-      "403 si un autre utilisateur tente l'accès.",
+      '🔒 Authorize obligatoire (401 sinon). ' +
+      '`id` (path) = champ **id** renvoyé par POST /auth/register — ' +
+      'celui du compte connecté. ' +
+      'Oui : on ne lit que **son propre solde** (ou un admin) : ' +
+      "id d'un autre utilisateur → **403**. " +
+      'Réponse : { userId, balance } — balance en string (FCFA).',
   })
   @ApiParam({
     name: 'id',
     example: '4f8a1b2c-4d5e-6f70-8192-a3b4c5d6e7f8',
-    description: 'UUID de l utilisateur',
+    description:
+      'UUID du compte = champ `id` de la réponse register (doit correspondre au JWT)',
+  })
+  @ApiOkResponse({
+    description: 'Solde du propriétaire (ou admin)',
+    schema: {
+      example: {
+        userId: '4f8a1b2c-4d5e-6f70-8192-a3b4c5d6e7f8',
+        balance: '100000',
+      },
+    },
   })
   async getBalance(
     @Param('id', ParseUUIDPipe) id: string,
@@ -71,14 +86,15 @@ export class UsersController {
   @Get(':id/payments')
   @ApiTags('6. Historique')
   @ApiOperation({
-    summary: 'Historique des paiements (du plus récent au plus ancien)',
+    summary: 'Historique de ses paiements (du plus récent au plus ancien)',
     description:
-      'Tableau de paiements de l utilisateur. Propriétaire ou admin — 403 sinon.',
+      '🔒 Authorize. `id` = champ `id` du register (son compte). ' +
+      'Tableau de paiements. Un autre id → **403**.',
   })
   @ApiParam({
     name: 'id',
     example: '4f8a1b2c-4d5e-6f70-8192-a3b4c5d6e7f8',
-    description: 'UUID de l utilisateur',
+    description: 'UUID du compte = champ `id` de la réponse register',
   })
   async listPayments(
     @Param('id', ParseUUIDPipe) id: string,

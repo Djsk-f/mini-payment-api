@@ -1,5 +1,10 @@
 import { Body, Controller, HttpCode, HttpStatus, Post } from '@nestjs/common';
-import { ApiOperation, ApiTags } from '@nestjs/swagger';
+import {
+  ApiOperation,
+  ApiOkResponse,
+  ApiCreatedResponse,
+  ApiTags,
+} from '@nestjs/swagger';
 import { CreateUserDto } from '../users/dto/create-user.dto';
 import { AuthService } from './auth.service';
 import { LoginDto } from './dto/login.dto';
@@ -17,9 +22,21 @@ export class AuthController {
   @ApiOperation({
     summary: 'Étape 1 — Créer un compte',
     description:
-      'Inscrit un utilisateur (nom, mot de passe, solde initial optionnel). ' +
-      'Réponse : id UUID, name, balance (string), role, createdAt. ' +
-      'Utilisez ensuite POST /auth/login pour obtenir les tokens.',
+      'Inscrit un utilisateur. **Notez le champ `id`** de la réponse : ' +
+      "c'est l'UUID à utiliser dans `/users/{id}/balance` et `/users/{id}/payments`. " +
+      'Ensuite : POST /auth/login → verify-otp pour obtenir le JWT.',
+  })
+  @ApiCreatedResponse({
+    description: 'Compte créé — copiez `id` pour les routes /users/{id}/…',
+    schema: {
+      example: {
+        id: '4f8a1b2c-4d5e-6f70-8192-a3b4c5d6e7f8',
+        name: 'alice',
+        balance: '100000',
+        role: 'USER',
+        createdAt: '2026-12-02T16:00:00.000Z',
+      },
+    },
   })
   register(@Body() dto: CreateUserDto) {
     return this.authService.register(dto);
@@ -31,9 +48,19 @@ export class AuthController {
   @ApiOperation({
     summary: 'Étape 2a — Login : mot de passe → challengeId + OTP',
     description:
-      'Vérifie les identifiants et génère un OTP 6 chiffres (10 min, 5 essais). ' +
-      'Hors production, devOtp est renvoyé dans la réponse pour faciliter les tests. ' +
-      "En production, l'OTP est envoyé hors bande.",
+      'Répond `{ challengeId, devOtp }` hors production. ' +
+      'Copiez ces deux valeurs pour l’étape suivante (verify-otp). ' +
+      'L’OTP dure 10 min, 5 essais max.',
+  })
+  @ApiOkResponse({
+    description: 'Challenge OTP (devOtp visible hors production)',
+    schema: {
+      example: {
+        challengeId: '3f8a1b2c-4d5e-6f70-8192-a3b4c5d6e7f8',
+        message: 'OTP envoyé',
+        devOtp: '123456',
+      },
+    },
   })
   login(@Body() dto: LoginDto) {
     return this.authService.login(dto);
@@ -45,8 +72,21 @@ export class AuthController {
   @ApiOperation({
     summary: 'Étape 2b — OTP → accessToken + refreshToken',
     description:
-      'Échange le challengeId + OTP contre un accessToken (15 min) et un refreshToken (7 j). ' +
-      "Collez l'accessToken dans Authorize (Bearer) pour les routes protégées.",
+      'Body : challengeId + devOtp (de l’étape login). ' +
+      'Réponse : **accessToken** → bouton Authorize (sans préfixe Bearer) ; ' +
+      'refreshToken pour POST /auth/refresh. Sans Authorize, les routes 🔒 renvoient 401.',
+  })
+  @ApiOkResponse({
+    description: 'Tokens JWT — collez accessToken dans Authorize',
+    schema: {
+      example: {
+        accessToken:
+          'eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiI0ZjhhLTFiMmMtNGQ1ZS…',
+        refreshToken:
+          'eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiI0ZjhhLTFiMmMtNGQ1ZS…',
+        tokenType: 'Bearer',
+      },
+    },
   })
   verifyOtp(@Body() dto: VerifyOtpDto) {
     return this.authService.verifyOtp(dto.challengeId, dto.otp);
