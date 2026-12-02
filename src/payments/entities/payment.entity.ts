@@ -8,7 +8,6 @@ import {
   ManyToOne,
   PrimaryColumn,
 } from 'typeorm';
-import { bigintTransformer } from '../../common/utils/bigint.transformer';
 import { User } from '../../users/entities/user.entity';
 import { PaymentStatus } from '../enums';
 
@@ -36,9 +35,9 @@ export class Payment {
   @JoinColumn({ name: 'user_id' })
   user: User;
 
-  // BIGINT → number : FCFA entiers, aucun float
-  @Column({ type: 'bigint', transformer: bigintTransformer })
-  amount: number;
+  // BIGINT PG → string : précision exacte au-delà de Number.MAX_SAFE_INTEGER
+  @Column({ type: 'bigint' })
+  amount: string;
 
   @Column({
     type: 'enum',

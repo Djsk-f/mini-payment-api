@@ -21,6 +21,7 @@ export class JwtStrategy extends PassportStrategy(Strategy) {
     if (payload.type !== TokenType.Access) {
       throw new UnauthorizedException();
     }
-    return { userId: payload.sub, name: payload.name };
+    // rôle servi aux guards d'autorisation (owner/admin)
+    return { userId: payload.sub, name: payload.name, role: payload.role };
   }
 }

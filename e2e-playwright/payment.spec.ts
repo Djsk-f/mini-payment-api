@@ -7,6 +7,8 @@ import {
 } from '@playwright/test';
 import { randomUUID } from 'crypto';
 import {
+  ADMIN_NAME,
+  BalanceResponse,
   LoginResponse,
   PaymentResponse,
   RegisterResponse,
@@ -32,13 +34,23 @@ test.describe('Parcours paiement de bout en bout', () => {
   let api: APIRequestContext;
   let token: string;
   let refreshToken: string;
+  const tokens = new Map<string, TokenResponse>();
+  // suffixe de run : la DB peut persister (reuseExistingServer) et le nom
+  // n'est pas unique — login trouverait un user d'un run précédent
+  const runId = randomUUID().slice(0, 8);
+  const uname = (base: string): string => `${base} ${runId}`;
 
-  const auth = () => ({ Authorization: `Bearer ${token}` });
+  const authFor = (label: string): Record<string, string> => {
+    const t = tokens.get(label);
+    if (!t) throw new Error(`pas de tokens pour ${label}`);
+    return { Authorization: `Bearer ${t.accessToken}` };
+  };
+  const auth = () => authFor(uname('PW Tester'));
 
   const register = async (
     name: string,
     password: string,
-    initialBalance = 0,
+    initialBalance: string | number = 0,
   ): Promise<RegisterResponse> => {
     const res = await api.post('/auth/register', {
       data: { name, password, initialBalance },
@@ -67,10 +79,29 @@ test.describe('Parcours paiement de bout en bout', () => {
 
   test.beforeAll(async () => {
     api = await request.newContext({ baseURL: 'http://localhost:3000' });
-    await register('PW Tester', TEST_PASSWORD, 0);
-    const tokens = await login('PW Tester', TEST_PASSWORD);
-    token = tokens.accessToken;
-    refreshToken = tokens.refreshToken;
+    const tester = uname('PW Tester');
+    await register(tester, TEST_PASSWORD, 0);
+    const tokens0 = await login(tester, TEST_PASSWORD);
+    token = tokens0.accessToken;
+    refreshToken = tokens0.refreshToken;
+    tokens.set(tester, tokens0);
+
+    // admin : nom stable pour ADMIN_USER_NAMES, mais le login doit tomber
+    // sur le user de CE run → on crée uniquement s'il n'existe pas encore
+    const adminLogin = await api.post('/auth/login', {
+      data: { name: ADMIN_NAME, password: TEST_PASSWORD },
+    });
+    if (adminLogin.status() === 200) {
+      const body = await readJson<LoginResponse>(adminLogin);
+      const verify = await api.post('/auth/verify-otp', {
+        data: { challengeId: body.challengeId, otp: body.devOtp },
+      });
+      expect(verify.status()).toBe(200);
+      tokens.set(ADMIN_NAME, await readJson<TokenResponse>(verify));
+    } else {
+      await register(ADMIN_NAME, TEST_PASSWORD, 0);
+      tokens.set(ADMIN_NAME, await login(ADMIN_NAME, TEST_PASSWORD));
+    }
   });
 
   test.afterAll(async () => {
@@ -78,34 +109,34 @@ test.describe('Parcours paiement de bout en bout', () => {
   });
 
   const createUser = async (
-    name: string,
-    initialBalance: number,
-  ): Promise<string> => {
-    const res = await api.post('/users', {
-      headers: auth(),
-      data: { name, password: TEST_PASSWORD, initialBalance },
-    });
-    expect(res.status()).toBe(201);
-    const body = await readJson<RegisterResponse>(res);
-    return body.id;
+    base: string,
+    initialBalance: string | number,
+  ): Promise<{ id: string; label: string }> => {
+    const label = uname(base);
+    const user = await register(label, TEST_PASSWORD, initialBalance);
+    tokens.set(label, await login(label, TEST_PASSWORD));
+    return { id: user.id, label };
   };
 
-  const balance = async (userId: string): Promise<number> => {
-    const res = await api.get(`/users/${userId}/balance`, { headers: auth() });
+  const balance = async (userId: string, actor: string): Promise<string> => {
+    const res = await api.get(`/users/${userId}/balance`, {
+      headers: authFor(actor),
+    });
     expect(res.status()).toBe(200);
-    const body = await readJson<{ userId: string; balance: number }>(res);
+    const body = await readJson<BalanceResponse>(res);
     return body.balance;
   };
 
+  // propriétaire = JWT, jamais d'userId dans le body
   const pay = (
-    userId: string,
-    amount: number,
+    amount: string | number,
     idempotencyKey: string,
+    actor: string,
     extra: Record<string, unknown> = {},
   ) =>
     api.post('/payments', {
-      headers: { ...auth(), 'Idempotency-Key': idempotencyKey },
-      data: { userId, amount, ...extra },
+      headers: { ...authFor(actor), 'Idempotency-Key': idempotencyKey },
+      data: { amount, ...extra },
     });
 
   const webhook = (
@@ -122,8 +153,13 @@ test.describe('Parcours paiement de bout en bout', () => {
       },
     });
 
-  const getPayment = async (reference: string): Promise<PaymentResponse> => {
-    const res = await api.get(`/payments/${reference}`, { headers: auth() });
+  const getPayment = async (
+    reference: string,
+    actor: string,
+  ): Promise<PaymentResponse> => {
+    const res = await api.get(`/payments/${reference}`, {
+      headers: authFor(actor),
+    });
     expect(res.status()).toBe(200);
     return readJson<PaymentResponse>(res);
   };
@@ -147,18 +183,20 @@ test.describe('Parcours paiement de bout en bout', () => {
   });
 
   test('Scénario A : création PENDING → webhook COMPLETED → historique → rejet', async () => {
-    const userId = await createUser('PW Alice', 100000);
+    const user = await createUser('PW Alice', 100000);
 
-    const res = await pay(userId, 30000, randomUUID(), {
+    const res = await pay(30000, randomUUID(), user.label, {
       description: 'Achat',
     });
     expect(res.status()).toBe(201);
     const payment = await readJson<PaymentResponse>(res);
     expect(payment.status).toBe('PENDING');
     expect(payment.reference).toMatch(/^PAY-[A-F0-9]{8}$/);
+    expect(payment.userId).toBe(user.id);
+    expect(payment.amount).toBe('30000');
     expect(payment.statusHistory).toHaveLength(1);
     expect(payment.statusHistory[0].status).toBe('PENDING');
-    expect(await balance(userId)).toBe(100000);
+    expect(await balance(user.id, user.label)).toBe('100000');
 
     // webhook sans secret → 401
     const noSecret = await api.post('/payments/webhook', {
@@ -174,10 +212,10 @@ test.describe('Parcours paiement de bout en bout', () => {
     const confirmed = await readJson<PaymentResponse>(wh);
     expect(confirmed.status).toBe('COMPLETED');
     expect(confirmed.statusHistory).toHaveLength(2);
-    expect(await balance(userId)).toBe(70000);
+    expect(await balance(user.id, user.label)).toBe('70000');
 
     // historique consultable
-    const fetched = await getPayment(payment.reference);
+    const fetched = await getPayment(payment.reference, user.label);
     expect(fetched.status).toBe('COMPLETED');
     expect(fetched.statusHistory.map((e) => e.status)).toEqual([
       'PENDING',
@@ -187,15 +225,15 @@ test.describe('Parcours paiement de bout en bout', () => {
     // paiement finalisé : toute re-modification est rejetée
     const rework = await webhook(payment.reference, 'FAILED');
     expect(rework.status()).toBe(400);
-    const still = await getPayment(payment.reference);
+    const still = await getPayment(payment.reference, user.label);
     expect(still.statusHistory).toHaveLength(2);
-    expect(await balance(userId)).toBe(70000);
+    expect(await balance(user.id, user.label)).toBe('70000');
   });
 
-  test('Scénario B : solde insuffisant au webhook → 400, PENDING intact', async () => {
-    const userId = await createUser('PW Bob', 20000);
+  test('Scénario B : solde insuffisant au webhook → 400, solde réel inchangé', async () => {
+    const user = await createUser('PW Bob', 20000);
 
-    const res = await pay(userId, 35000, randomUUID());
+    const res = await pay(35000, randomUUID(), user.label);
     expect(res.status()).toBe(201);
     const payment = await readJson<PaymentResponse>(res);
     expect(payment.status).toBe('PENDING');
@@ -203,47 +241,85 @@ test.describe('Parcours paiement de bout en bout', () => {
     const wh = await webhook(payment.reference, 'COMPLETED');
     expect(wh.status()).toBe(400);
 
-    expect(await balance(userId)).toBe(20000);
-    const fetched = await getPayment(payment.reference);
+    expect(await balance(user.id, user.label)).toBe('20000');
+    const fetched = await getPayment(payment.reference, user.label);
     expect(fetched.status).toBe('PENDING');
     expect(fetched.statusHistory).toHaveLength(1);
   });
 
   test('Scénario C : même Idempotency-Key → un seul débit après webhook', async () => {
-    const userId = await createUser('PW Carl', 100000);
+    const user = await createUser('PW Carl', 100000);
     const key = randomUUID();
 
-    const first = await pay(userId, 30000, key);
+    const first = await pay(30000, key, user.label);
     expect(first.status()).toBe(201);
     const firstPayment = await readJson<PaymentResponse>(first);
 
-    const second = await pay(userId, 30000, key);
+    const second = await pay(30000, key, user.label);
     expect(second.status()).toBe(201);
     const secondPayment = await readJson<PaymentResponse>(second);
     expect(secondPayment.reference).toBe(firstPayment.reference);
 
-    expect(await balance(userId)).toBe(100000);
+    expect(await balance(user.id, user.label)).toBe('100000');
 
     const wh = await webhook(firstPayment.reference, 'COMPLETED');
     expect(wh.status()).toBe(200);
-    expect(await balance(userId)).toBe(70000);
+    expect(await balance(user.id, user.label)).toBe('70000');
 
     // webhook rejoué → finalisé
     const replay = await webhook(firstPayment.reference, 'COMPLETED');
     expect(replay.status()).toBe(400);
-    expect(await balance(userId)).toBe(70000);
+    expect(await balance(user.id, user.label)).toBe('70000');
+  });
+
+  test('Idempotence : même clé + montant différent → 409, aucun second paiement', async () => {
+    const user = await createUser('PW Delta', 100000);
+    const key = randomUUID();
+
+    const first = await pay(30000, key, user.label);
+    expect(first.status()).toBe(201);
+
+    const conflict = await pay(40000, key, user.label);
+    expect(conflict.status()).toBe(409);
+
+    expect(await balance(user.id, user.label)).toBe('100000');
+    const history = await api.get(`/users/${user.id}/payments`, {
+      headers: authFor(user.label),
+    });
+    const items = await readJson<PaymentResponse[]>(history);
+    expect(items).toHaveLength(1);
+  });
+
+  test('Idempotence : même clé + utilisateur différent → 409', async () => {
+    const e1 = await createUser('PW E1', 100000);
+    const e2 = await createUser('PW E2', 100000);
+    const key = randomUUID();
+
+    const ok = await pay(30000, key, e1.label);
+    expect(ok.status()).toBe(201);
+
+    const conflict = await pay(30000, key, e2.label);
+    expect(conflict.status()).toBe(409);
+
+    expect(await balance(e1.id, e1.label)).toBe('100000');
+    expect(await balance(e2.id, e2.label)).toBe('100000');
+    const history = await api.get(`/users/${e2.id}/payments`, {
+      headers: authFor(e2.label),
+    });
+    const items = await readJson<PaymentResponse[]>(history);
+    expect(items).toHaveLength(0);
   });
 
   test('Scénario D : concurrence 80k + 50k → webhooks concurrents, un seul passe', async () => {
-    const userId = await createUser('PW Dana', 100000);
+    const user = await createUser('PW Dana', 100000);
 
     const [r1, r2] = await Promise.all([
-      pay(userId, 80000, randomUUID()),
-      pay(userId, 50000, randomUUID()),
+      pay(80000, randomUUID(), user.label),
+      pay(50000, randomUUID(), user.label),
     ]);
     expect(r1.status()).toBe(201);
     expect(r2.status()).toBe(201);
-    expect(await balance(userId)).toBe(100000);
+    expect(await balance(user.id, user.label)).toBe('100000');
 
     const p1 = await readJson<PaymentResponse>(r1);
     const p2 = await readJson<PaymentResponse>(r2);
@@ -256,23 +332,107 @@ test.describe('Parcours paiement de bout en bout', () => {
     const statuses = [w1.status(), w2.status()].sort();
     expect(statuses).toEqual([200, 400]);
 
-    const finalBalance = await balance(userId);
-    expect(finalBalance).toBeGreaterThanOrEqual(0);
-    expect([20000, 50000]).toContain(finalBalance);
+    const finalBalance = await balance(user.id, user.label);
+    expect(['20000', '50000']).toContain(finalBalance);
   });
 
-  test('Scénario E : simulateError → 500, aucun paiement créé', async () => {
-    const userId = await createUser('PW Eve', 50000);
+  test('Scénario E : simulateError → 500, rollback : solde et historique intacts', async () => {
+    const user = await createUser('PW Eve', 50000);
 
-    const res = await pay(userId, 10000, randomUUID(), { simulateError: true });
+    const res = await pay(10000, randomUUID(), user.label, {
+      simulateError: true,
+    });
     expect(res.status()).toBe(500);
 
-    expect(await balance(userId)).toBe(50000);
+    expect(await balance(user.id, user.label)).toBe('50000');
 
-    const history = await api.get(`/users/${userId}/payments`, {
-      headers: auth(),
+    const history = await api.get(`/users/${user.id}/payments`, {
+      headers: authFor(user.label),
     });
     const items = await readJson<PaymentResponse[]>(history);
     expect(items).toHaveLength(0);
+  });
+
+  test('Précision : solde au-delà de MAX_SAFE_INTEGER exact après débit', async () => {
+    const initial = '9007199254740993';
+    const user = await createUser('PW Precise', initial);
+    expect(await balance(user.id, user.label)).toBe(initial);
+
+    const res = await pay(100000, randomUUID(), user.label);
+    expect(res.status()).toBe(201);
+    const payment = await readJson<PaymentResponse>(res);
+    expect(payment.amount).toBe('100000');
+
+    const wh = await webhook(payment.reference, 'COMPLETED');
+    expect(wh.status()).toBe(200);
+
+    expect(await balance(user.id, user.label)).toBe('9007199254640993');
+  });
+
+  test("Autorisation : l'accès aux ressources d'un autre utilisateur → 403", async () => {
+    const alice = await createUser('PW AuthAlice', 100000);
+    const bob = await createUser('PW AuthBob', 50000);
+
+    const payRes = await pay(10000, randomUUID(), bob.label);
+    expect(payRes.status()).toBe(201);
+    const bobPayment = await readJson<PaymentResponse>(payRes);
+
+    // débit réel via webhook pour vérifier l'état en base
+    const wh = await webhook(bobPayment.reference, 'COMPLETED');
+    expect(wh.status()).toBe(200);
+
+    // Alice ne voit ni solde, ni historique, ni paiement de Bob
+    const bal = await api.get(`/users/${bob.id}/balance`, {
+      headers: authFor(alice.label),
+    });
+    expect(bal.status()).toBe(403);
+
+    const hist = await api.get(`/users/${bob.id}/payments`, {
+      headers: authFor(alice.label),
+    });
+    expect(hist.status()).toBe(403);
+
+    const detail = await api.get(`/payments/${bobPayment.reference}`, {
+      headers: authFor(alice.label),
+    });
+    expect(detail.status()).toBe(403);
+
+    // propriétaire OK, admin OK
+    expect(await balance(bob.id, bob.label)).toBe('40000');
+    const adminBal = await api.get(`/users/${bob.id}/balance`, {
+      headers: authFor(ADMIN_NAME),
+    });
+    expect(adminBal.status()).toBe(200);
+    expect((await readJson<BalanceResponse>(adminBal)).balance).toBe('40000');
+
+    // POST /users : USER → 403, ADMIN → 201
+    const forbidden = await api.post('/users', {
+      headers: authFor(alice.label),
+      data: {
+        name: `PW Hacker ${runId}`,
+        password: TEST_PASSWORD,
+        initialBalance: 1,
+      },
+    });
+    expect(forbidden.status()).toBe(403);
+
+    const created = await api.post('/users', {
+      headers: authFor(ADMIN_NAME),
+      data: {
+        name: `PW ByAdmin ${runId}`,
+        password: TEST_PASSWORD,
+        initialBalance: 42,
+      },
+    });
+    expect(created.status()).toBe(201);
+    expect((await readJson<RegisterResponse>(created)).balance).toBe('42');
+  });
+
+  test('userId dans le body de POST /payments → 400 (whitelist)', async () => {
+    const res = await api.post('/payments', {
+      headers: { ...auth(), 'Idempotency-Key': randomUUID() },
+      data: { userId: randomUUID(), amount: 1000 },
+    });
+    expect(res.status()).toBe(400);
   });
 });

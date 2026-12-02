@@ -85,7 +85,12 @@ export class AuthService {
 
   private async issueTokens(user: User): Promise<TokenResponse> {
     // jti unique : deux tokens émis dans la même seconde restent distincts
-    const base = { sub: user.id, name: user.name, jti: randomUUID() };
+    const base = {
+      sub: user.id,
+      name: user.name,
+      role: user.role,
+      jti: randomUUID(),
+    };
     const [accessToken, refreshToken] = await Promise.all([
       this.jwtService.signAsync(
         { ...base, type: TokenType.Access },

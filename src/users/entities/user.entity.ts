@@ -5,7 +5,7 @@ import {
   Entity,
   PrimaryGeneratedColumn,
 } from 'typeorm';
-import { bigintTransformer } from '../../common/utils/bigint.transformer';
+import { UserRole } from '../enums';
 
 @Entity('users')
 @Check(`"balance" >= 0`)
@@ -16,9 +16,12 @@ export class User {
   @Column()
   name: string;
 
-  // BIGINT → number : FCFA entiers, aucun float
-  @Column({ type: 'bigint', transformer: bigintTransformer })
-  balance: number;
+  // BIGINT PG → string : précision exacte au-delà de Number.MAX_SAFE_INTEGER
+  @Column({ type: 'bigint' })
+  balance: string;
+
+  @Column({ type: 'enum', enum: UserRole, default: UserRole.User })
+  role: UserRole;
 
   // jamais chargé par défaut : seul findByNameWithPassword le sélectionne
   @Column({ select: false })

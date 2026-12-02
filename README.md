@@ -10,18 +10,20 @@ Organisation **feature-first** sous `src/` :
 src/
 ├── common/            # middleware, filtre, decorators, constantes, utils
 │   ├── constants/     #   http.constants, crypto.constants (BCRYPT_ROUNDS)
-│   ├── decorators/
+│   ├── decorators/    #   current-user, idempotency-key, request-id
 │   ├── filters/
 │   ├── middlewares/
-│   └── utils/         #   bigint.transformer, header.util, query-error.util
+│   └── utils/         #   header.util, query-error.util
 ├── database/          # configuration TypeORM
-├── auth/              # inscription, login 2FA (OTP), tokens JWT
+├── auth/              # inscription, login 2FA (OTP), tokens JWT, authz
 │   ├── enums/         #   TokenType (barrel index.ts)
 │   ├── dto/
 │   ├── auth.constants.ts
+│   ├── authz.util.ts  #   assertOwnerOrAdmin / assertAdmin
 │   ├── otp.service.ts #   store des challenges OTP (SRP)
-│   └── jwt-payload.ts
-├── users/             # /users (création, solde, historique)
+│   └── jwt-payload.ts #   JwtPayload + AuthUser
+├── users/             # /users (création admin, solde, historique)
+│   └── enums/         #   UserRole USER|ADMIN (barrel index.ts)
 └── payments/          # /payments (cycle de vie, webhook)
     ├── enums/         #   PaymentStatus (barrel index.ts)
     ├── dto/
@@ -38,10 +40,11 @@ src/
   4. `POST /auth/refresh` renouvelle les tokens — un accessToken ne peut jamais servir de refreshToken (`type: 'refresh'` exigé, et inversement via la strategy JWT).
 - **Cycle de vie des paiements** : `PENDING → PROCESSING → COMPLETED | FAILED | CANCELLED`. La création enregistre en `PENDING` (aucun débit) ; le **débit n'a lieu qu'au passage à `COMPLETED`**, déclenché par un webhook opérateur. Chaque transition est validée par une machine à états (les statuts finaux `COMPLETED`/`FAILED`/`CANCELLED` sont verrouillés) et horodatée dans `statusHistory` (`{ status, changedAt, reason }`).
 - **Webhook simulé** : `POST /payments/webhook` reçoit `{ reference, status, reason }` et simule le retour d'un agrégateur. Route protégée uniquement par le header `x-webhook-secret` comparé à `WEBHOOK_SECRET` (défaut local `local-webhook-secret`, comparaison à temps constant) — pas de JWT.
-- **BIGINT pour les montants** : `balance` et `amount` sont des `BIGINT` PostgreSQL convertis en `number` côté TypeScript. Validation stricte `@IsInt()` — aucun float ne circule.
-- **Idempotence (`Idempotency-Key`)** : chaque `POST /payments` exige ce header. Si la clé a déjà été traitée, le paiement initial est renvoyé sans second débit (contrainte unique en base + re-vérification en cas de course).
+- **BIGINT pour les montants** : `balance` et `amount` sont des `BIGINT` PostgreSQL représentés en **`string`** côté TypeScript/JSON — aucune perte de précision au-delà de `Number.MAX_SAFE_INTEGER`. L'arithmétique (comparaison, débit) utilise `BigInt`. Validation stricte : entiers positifs (`/^[1-9]\d*$/`), aucun float.
+- **Autorisations (JWT)** : l'identité du propriétaire vient **toujours du JWT** (`userId` absent du body — un champ supplémentaire est rejeté en 400). Chaque utilisateur a un rôle `USER` ou `ADMIN` (noms dans `ADMIN_USER_NAMES` → `ADMIN` à l'inscription). `assertOwnerOrAdmin` sur solde / historique / détail de paiement ; `POST /users` réservé aux admin.
+- **Idempotence (`Idempotency-Key`)** : chaque `POST /payments` exige ce header. Même clé + mêmes params (user, montant) → paiement initial sans second débit ; même clé + params différents → **409 Conflict**. Contrainte unique en base + re-vérification en cas de course.
 - **Concurrence (`SELECT ... FOR UPDATE`)** : chaque paiement ouvre une transaction avec un verrou pessimiste sur la ligne utilisateur. Deux débits simultanés sur un solde insuffisant ne peuvent pas se chevaucher — l'un passe, l'autre échoue en 400.
-- **Atomicité / rollback** : toute erreur en cours de transaction (solde insuffisant, `simulateError: true`, contrainte violée) déclenche un `rollbackTransaction()` puis un `release()` — le solde reste intact.
+- **Atomicité / rollback** : `withTransaction` connecte et démarre la transaction dans le `try` ; toute erreur → rollback si la transaction est active (erreur de rollback/release loguée sans masquer l'erreur originale) puis `release()`. `simulateError: true` déclenche ce chemin — **refusé en 400 si `NODE_ENV=production`**.
 - **Validation globale** : `ValidationPipe` avec `whitelist`, `forbidNonWhitelisted` et `transform`.
 - **Traçabilité** : chaque requête porte un `X-Request-Id` (UUID), logué avec la méthode, l'URL, le statut et la latence. Le filtre global `AllExceptionsFilter` renvoie `{ statusCode, timestamp, path, requestId, message, error }`.
 
@@ -83,12 +86,12 @@ npm run test:playwright
 | `POST` | `/auth/login` | Étape 1 2FA : vérifie le mot de passe, génère un OTP |
 | `POST` | `/auth/verify-otp` | Étape 2 2FA : vérifie l'OTP, délivre accessToken + refreshToken |
 | `POST` | `/auth/refresh` | Échange un refreshToken contre de nouveaux tokens |
-| `POST` | `/users` | Crée/initialise un utilisateur (mot de passe requis) |
-| `GET` | `/users/:id/balance` | Solde disponible |
-| `GET` | `/users/:id/payments` | Historique (du plus récent au plus ancien) |
-| `POST` | `/payments` | Crée un paiement en `PENDING` (header `Idempotency-Key` requis) |
+| `POST` | `/users` | Crée un utilisateur (**admin uniquement**) |
+| `GET` | `/users/:id/balance` | Solde (propriétaire ou admin) |
+| `GET` | `/users/:id/payments` | Historique (propriétaire ou admin) |
+| `POST` | `/payments` | Crée un paiement pour l'utilisateur du JWT (header `Idempotency-Key` requis) |
 | `POST` | `/payments/webhook` | Transition de statut (header `x-webhook-secret`, débit si `COMPLETED`) |
-| `GET` | `/payments/:reference` | Statut actuel + `statusHistory` |
+| `GET` | `/payments/:reference` | Statut actuel + `statusHistory` (propriétaire ou admin) |
 
 Toutes les routes sauf `/auth/*` et `/payments/webhook` exigent `Authorization: Bearer <accessToken>`. Le webhook exige uniquement `x-webhook-secret`.
 
@@ -99,7 +102,7 @@ Toutes les routes sauf `/auth/*` et `/payments/webhook` exigent `Authorization: 
 curl -s -X POST http://localhost:3000/auth/register \
   -H "Content-Type: application/json" \
   -d '{"name":"Alice","password":"Password1","initialBalance":100000}'
-# → { "id": "...", "name": "Alice", "balance": 100000, ... }
+# → { "id": "...", "name": "Alice", "balance": "100000", "role": "USER", ... }
 
 # 2. Login étape 1 : mot de passe → challengeId + OTP
 #    (hors production, devOtp est renvoyé dans la réponse)
@@ -126,14 +129,14 @@ USER_ID="<id_retourné à l'inscription>"
 # 5. Consulter le solde
 curl -s http://localhost:3000/users/$USER_ID/balance \
   -H "Authorization: Bearer $TOKEN"
-# → { "userId": "...", "balance": 100000 }
+# → { "userId": "...", "balance": "100000" }
 
-# 6. Créer un paiement → PENDING (aucun débit)
+# 6. Créer un paiement → PENDING (aucun débit ; le payeur est le JWT)
 PAY=$(curl -s -X POST http://localhost:3000/payments \
   -H "Authorization: Bearer $TOKEN" \
   -H "Content-Type: application/json" \
   -H "Idempotency-Key: $(uuidgen)" \
-  -d "{\"userId\":\"$USER_ID\",\"amount\":30000,\"description\":\"Achat produit\"}")
+  -d '{"amount":30000,"description":"Achat produit"}')
 REF=$(echo "$PAY" | jq -r .reference)
 echo "$PAY" | jq '{reference, status, statusHistory}'
 # → { "reference": "PAY-A1B2C3D4", "status": "PENDING", "statusHistory": [{...}] }
@@ -162,11 +165,12 @@ curl -s http://localhost:3000/payments/$REF \
   -H "Authorization: Bearer $TOKEN"
 
 # 11. Rejouer la création avec la même clé → même référence, aucun second paiement
+#     (même clé + montant/user différent → 409 Conflict)
 curl -s -X POST http://localhost:3000/payments \
   -H "Authorization: Bearer $TOKEN" \
   -H "Content-Type: application/json" \
   -H "Idempotency-Key: <même_clé>" \
-  -d "{\"userId\":\"$USER_ID\",\"amount\":30000}"
+  -d '{"amount":30000}'
 
 # 12. Historique des paiements
 curl -s http://localhost:3000/users/$USER_ID/payments \

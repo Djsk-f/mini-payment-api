@@ -1,5 +1,6 @@
 import {
   BadRequestException,
+  ConflictException,
   Injectable,
   Logger,
   NotFoundException,
@@ -43,6 +44,15 @@ function statusEntry(
   return { status, changedAt: new Date().toISOString(), reason };
 }
 
+// mêmes params idempotence = OK ; params différents = conflit
+function sameIdempotencyParams(
+  existing: Payment,
+  userId: string,
+  amount: string,
+): boolean {
+  return existing.userId === userId && existing.amount === amount;
+}
+
 @Injectable()
 export class PaymentsService {
   private readonly logger = new Logger(PaymentsService.name);
@@ -56,11 +66,23 @@ export class PaymentsService {
   // création : statut PENDING, aucun débit (le débit a lieu à COMPLETED)
   async create(
     dto: CreatePaymentDto,
+    userId: string,
     idempotencyKey: string,
   ): Promise<Payment> {
-    // Idempotence : si la clé a déjà été traitée, on renvoie le paiement initial
+    if (dto.simulateError && process.env.NODE_ENV === 'production') {
+      throw new BadRequestException(
+        'simulateError est désactivé en production',
+      );
+    }
+
+    // Idempotence : même clé + mêmes params → paiement initial ; sinon 409
     const existing = await this.findByIdempotencyKey(idempotencyKey);
     if (existing) {
+      if (!sameIdempotencyParams(existing, userId, dto.amount)) {
+        throw new ConflictException(
+          "Clé d'idempotence réutilisée avec des paramètres différents",
+        );
+      }
       this.logger.log(
         `idempotence: clé déjà traitée, retour de ${existing.reference}`,
       );
@@ -70,7 +92,7 @@ export class PaymentsService {
     try {
       const payment = await this.withTransaction(async (manager) => {
         const user = await manager.findOne(User, {
-          where: { id: dto.userId },
+          where: { id: userId },
         });
         if (!user) throw new NotFoundException('Utilisateur introuvable');
 
@@ -96,12 +118,19 @@ export class PaymentsService {
       );
       return payment;
     } catch (err) {
-      this.logger.error(`rollback création: ${(err as Error).message}`);
+      if (!(err instanceof Error && isUniqueViolation(err))) {
+        this.logger.error(`rollback création: ${(err as Error).message}`);
+      }
 
-      // Course sur la même clé : contrainte unique violée → on renvoie le paiement gagnant
-      if (isUniqueViolation(err)) {
+      // Course sur la même clé : contrainte unique → paiement gagnant
+      if (err instanceof Error && isUniqueViolation(err)) {
         const winner = await this.findByIdempotencyKey(idempotencyKey);
         if (winner) {
+          if (!sameIdempotencyParams(winner, userId, dto.amount)) {
+            throw new ConflictException(
+              "Clé d'idempotence réutilisée avec des paramètres différents",
+            );
+          }
           this.logger.log(
             `idempotence (course): retour de ${winner.reference}`,
           );
@@ -185,6 +214,7 @@ export class PaymentsService {
     throw new BadRequestException(`Transition ${from} → ${to} non autorisée`);
   }
 
+  // BigInt : aucune perte de précision sur les comparaisons/additions
   private async debitUser(
     manager: EntityManager,
     payment: Payment,
@@ -194,32 +224,50 @@ export class PaymentsService {
       lock: { mode: 'pessimistic_write' },
     });
     if (!user) throw new NotFoundException('Utilisateur introuvable');
-    if (user.balance < payment.amount) {
+    const balance = BigInt(user.balance);
+    const amount = BigInt(payment.amount);
+    if (balance < amount) {
       this.logger.warn(
         `solde insuffisant à la confirmation: ref=${payment.reference} solde=${user.balance} montant=${payment.amount}`,
       );
       throw new BadRequestException('Solde insuffisant');
     }
-    user.balance -= payment.amount;
+    user.balance = (balance - amount).toString();
     await manager.save(user);
   }
 
-  // encapsule connect / startTransaction / commit / rollback / release
+  // connect/start dans le try : toute erreur avant commit → rollback si actif,
+  // l'erreur originale est toujours rethrowée (jamais masquée par le cleanup)
   private async withTransaction<T>(
     fn: (manager: EntityManager) => Promise<T>,
   ): Promise<T> {
     const runner = this.dataSource.createQueryRunner();
-    await runner.connect();
-    await runner.startTransaction();
+    let transactionStarted = false;
     try {
+      await runner.connect();
+      await runner.startTransaction();
+      transactionStarted = true;
       const result = await fn(runner.manager);
       await runner.commitTransaction();
+      transactionStarted = false;
       return result;
     } catch (err) {
-      await runner.rollbackTransaction();
+      if (transactionStarted && runner.isTransactionActive) {
+        try {
+          await runner.rollbackTransaction();
+        } catch (rollbackErr) {
+          this.logger.error(
+            `rollback échoué: ${(rollbackErr as Error).message}`,
+          );
+        }
+      }
       throw err;
     } finally {
-      await runner.release();
+      try {
+        await runner.release();
+      } catch (releaseErr) {
+        this.logger.error(`release échoué: ${(releaseErr as Error).message}`);
+      }
     }
   }
 

@@ -2,7 +2,8 @@
 export interface RegisterResponse {
   id: string;
   name: string;
-  balance: number;
+  balance: string;
+  role?: string;
 }
 
 export interface LoginResponse {
@@ -19,7 +20,7 @@ export interface TokenResponse {
 
 export interface BalanceResponse {
   userId: string;
-  balance: number;
+  balance: string;
 }
 
 export interface PaymentStatusEntry {
@@ -31,7 +32,7 @@ export interface PaymentStatusEntry {
 export interface PaymentResponse {
   reference: string;
   userId: string;
-  amount: number;
+  amount: string;
   status: string;
   description: string | null;
   statusHistory: PaymentStatusEntry[];
@@ -39,3 +40,5 @@ export interface PaymentResponse {
 
 export const TEST_PASSWORD = 'Password1';
 export const TEST_WEBHOOK_SECRET = 'local-webhook-secret';
+// nom réservé via ADMIN_USER_NAMES pour les tests admin
+export const ADMIN_NAME = 'RootAdmin';

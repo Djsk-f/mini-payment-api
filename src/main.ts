@@ -2,17 +2,137 @@ import { NestFactory } from '@nestjs/core';
 import { DocumentBuilder, SwaggerModule } from '@nestjs/swagger';
 import { AppModule } from './app.module';
 
+// ordre imposé des tags = parcours de test du recruteur
+const TAG_ORDER = [
+  '1. Compte',
+  '2. Authentification',
+  '3. Profil et solde',
+  '4. Paiement',
+  '5. Détail du paiement',
+  '6. Historique',
+];
+
+// shape minimal du document OpenAPI généré par Nest (évite les types flous)
+interface SwaggerParam {
+  name?: unknown;
+  in?: unknown;
+  example?: unknown;
+  schema?: Record<string, unknown>;
+}
+
+interface SwaggerOp {
+  tags?: string[];
+  parameters?: SwaggerParam[];
+}
+
+interface SwaggerDoc {
+  tags?: Array<{ name: string; description?: string }>;
+  paths: Record<string, Record<string, SwaggerOp | undefined> | undefined>;
+}
+
+function asDoc(document: unknown): SwaggerDoc {
+  return document as SwaggerDoc;
+}
+
+// ne garde que les tags du parcours ; les tags auto (Auth/Users/…) partent
+function normalizeTags(document: SwaggerDoc): void {
+  for (const item of Object.values(document.paths)) {
+    for (const op of Object.values(item ?? {})) {
+      if (!op?.tags) continue;
+      const journey = op.tags.filter((t) => TAG_ORDER.includes(t));
+      if (journey.length > 0) op.tags = journey;
+    }
+  }
+  const used = new Set<string>();
+  for (const item of Object.values(document.paths)) {
+    for (const op of Object.values(item ?? {})) {
+      for (const t of op?.tags ?? []) used.add(t);
+    }
+  }
+  document.tags = TAG_ORDER.filter((name) => used.has(name)).map((name) => ({
+    name,
+  }));
+}
+
+// ApiHeader/ApiParam : l'example racine n'apparaît pas toujours → schema.example
+function ensureExamples(document: SwaggerDoc): void {
+  const pathExamples: Record<string, string> = {
+    id: '4f8a1b2c-4d5e-6f70-8192-a3b4c5d6e7f8',
+    reference: 'PAY-A1B2C3D4',
+  };
+  const headerExamples: Record<string, string> = {
+    'Idempotency-Key': 'c0a8012e-1b3d-4e5f-8a7b-9c0d1e2f3a4b',
+    'x-webhook-secret': 'local-webhook-secret',
+  };
+
+  for (const item of Object.values(document.paths)) {
+    for (const op of Object.values(item ?? {})) {
+      for (const param of op?.parameters ?? []) {
+        const name = typeof param.name === 'string' ? param.name : '';
+        const location = typeof param.in === 'string' ? param.in : '';
+        const example =
+          location === 'path'
+            ? pathExamples[name]
+            : location === 'header'
+              ? headerExamples[name]
+              : undefined;
+        if (!example) continue;
+        const schema = param.schema ?? {};
+        if (schema.example === undefined) {
+          schema.example = example;
+          param.schema = schema;
+        }
+        if (param.example === undefined) param.example = example;
+      }
+    }
+  }
+}
+
 async function bootstrap() {
   const app = await NestFactory.create(AppModule);
 
   const config = new DocumentBuilder()
     .setTitle('Mini Payment API')
-    .setDescription('API de paiement sécurisée (NestJS + PostgreSQL)')
+    .setDescription(
+      [
+        'API de paiement sécurisée (NestJS + PostgreSQL) — montants en FCFA.',
+        '',
+        '**Parcours de test recommandé :**',
+        '1. `POST /auth/register` — créer un compte (ex. alice / Password1)',
+        '2. `POST /auth/login` puis `POST /auth/verify-otp` — obtenir le JWT (hors prod, `devOtp` est dans la réponse login)',
+        '3. `GET /users/{id}/balance` — consulter le solde (Authorize : Bearer)',
+        '4. `POST /payments` — créer un paiement (header `Idempotency-Key` requis, aucun débit en PENDING)',
+        '5. `POST /payments/webhook` — simuler l’opérateur (`x-webhook-secret`) : COMPLETED débite',
+        '6. `GET /payments/{reference}` puis `GET /users/{id}/payments` — détail et historique',
+        '',
+        '**Scénarios utiles :** solde insuffisant (montant > solde puis webhook COMPLETED → 400),',
+        'idempotence (même clé + même corps → même référence ; paramètres différents → 409),',
+        '`simulateError: true` → rollback (500) ; les soldes ≥ 2^53 sont des strings pour la précision.',
+      ].join('\n'),
+    )
     .setVersion('1.0')
-    .addBearerAuth()
+    .addBearerAuth(
+      {
+        type: 'http',
+        scheme: 'bearer',
+        bearerFormat: 'JWT',
+        description:
+          "Collez l'accessToken de /auth/verify-otp (sans « Bearer »)",
+      },
+      'bearer',
+    )
     .build();
-  const document = SwaggerModule.createDocument(app, config);
-  SwaggerModule.setup('api/docs', app, document);
+
+  const document = asDoc(SwaggerModule.createDocument(app, config));
+  normalizeTags(document);
+  ensureExamples(document);
+
+  // setup attend OpenAPIObject complet ; on repasse le document typé localement
+  SwaggerModule.setup(
+    'api/docs',
+    app,
+    document as unknown as Parameters<typeof SwaggerModule.setup>[2],
+  );
 
   await app.listen(process.env.PORT ?? 3000);
 }
