@@ -38,8 +38,8 @@ src/
   2. `POST /auth/login` vérifie le mot de passe puis génère un **OTP à 6 chiffres** (expiration 10 min, 5 tentatives max, à usage unique). L'OTP est haché en base ; hors production il est retourné dans `devOtp` pour les tests.
   3. `POST /auth/verify-otp` échange l'OTP contre un **userId**, un **accessToken** (15 min) et un **refreshToken** (7 j).
   4. `POST /auth/refresh` renouvelle les tokens — un accessToken ne peut jamais servir de refreshToken (`type: 'refresh'` exigé, et inversement via la strategy JWT).
-- **Cycle de vie des paiements** : `PENDING → PROCESSING → COMPLETED | FAILED | CANCELLED`. La création enregistre en `PENDING` (aucun débit) ; le **débit n'a lieu qu'au passage à `COMPLETED`**, déclenché par un webhook opérateur. Chaque transition est validée par une machine à états (les statuts finaux `COMPLETED`/`FAILED`/`CANCELLED` sont verrouillés) et horodatée dans `statusHistory` (`{ status, changedAt, reason }`).
-- **Webhook simulé** : `POST /payments/webhook` reçoit `{ reference, status, reason }` et simule le retour d'un agrégateur. Route protégée uniquement par le header `x-webhook-secret` comparé à `WEBHOOK_SECRET` (défaut local `local-webhook-secret`, comparaison à temps constant) — pas de JWT.
+- **Cycle de vie des paiements** : la création enregistre en `PENDING` (aucun débit). Le **webhook opérateur settle** le paiement sans champ `status` : **solde suffisant → `COMPLETED` (débit)**, **sinon → `FAILED` (sans débit)**. Les statuts finaux `COMPLETED`/`FAILED`/`CANCELLED` sont verrouillés (rejeu → 400) et chaque décision est horodatée dans `statusHistory` (`{ status, changedAt, reason }`).
+- **Webhook simulé** : `POST /payments/webhook` reçoit `{ reference, reason? }` et simule le retour d'un agrégateur — le statut est décidé côté serveur. Route protégée uniquement par le header `x-webhook-secret` comparé à `WEBHOOK_SECRET` (défaut local `local-webhook-secret`, comparaison à temps constant) — pas de JWT.
 - **BIGINT pour les montants** : `balance` et `amount` sont des `BIGINT` PostgreSQL représentés en **`string`** côté TypeScript/JSON — aucune perte de précision au-delà de `Number.MAX_SAFE_INTEGER`. L'arithmétique (comparaison, débit) utilise `BigInt`. Validation stricte : entiers positifs (`/^[1-9]\d*$/`), aucun float.
 - **Autorisations (JWT)** : l'identité du propriétaire vient **toujours du JWT** (`userId` absent du body — un champ supplémentaire est rejeté en 400). Chaque utilisateur a un rôle `USER` ou `ADMIN` (emails dans `ADMIN_USER_EMAILS` → `ADMIN` à l'inscription). `assertOwnerOrAdmin` sur solde / historique / détail de paiement ; `POST /users` réservé aux admin. **`email` = clé unique de login** (UNIQUE en base) ; `name` = pseudo d'affichage non unique.
 - **Idempotence (`Idempotency-Key`)** : chaque `POST /payments` exige ce header. Même clé + mêmes params (user, montant) → paiement initial sans second débit ; même clé + params différents → **409 Conflict**. Contrainte unique en base + re-vérification en cas de course.
@@ -90,7 +90,7 @@ npm run test:playwright
 | `GET` | `/users/:id/balance` | Solde (propriétaire ou admin) |
 | `GET` | `/users/:id/payments` | Historique (propriétaire ou admin) |
 | `POST` | `/payments` | Crée un paiement pour l'utilisateur du JWT (header `Idempotency-Key` requis) |
-| `POST` | `/payments/webhook` | Transition de statut (header `x-webhook-secret`, débit si `COMPLETED`) |
+| `POST` | `/payments/webhook` | Settle du paiement (header `x-webhook-secret` ; solde OK → COMPLETED, sinon FAILED) |
 | `GET` | `/payments/:reference` | Statut actuel + `statusHistory` (propriétaire ou admin) |
 
 Toutes les routes sauf `/auth/*` et `/payments/webhook` exigent `Authorization: Bearer <accessToken>`. Le webhook exige uniquement `x-webhook-secret`.
@@ -144,21 +144,21 @@ echo "$PAY" | jq '{reference, status, statusHistory}'
 # 7. Webhook opérateur (sans secret → 401)
 curl -s -X POST http://localhost:3000/payments/webhook \
   -H "Content-Type: application/json" \
-  -d "{\"reference\":\"$REF\",\"status\":\"COMPLETED\"}"
+  -d "{\"reference\":\"$REF\"}"
 # → 401 { "message": "Secret webhook invalide" }
 
-# 8. Webhook avec le secret → COMPLETED + débit
+# 8. Webhook avec le secret → settle (pas de champ status)
 curl -s -X POST http://localhost:3000/payments/webhook \
   -H "Content-Type: application/json" \
   -H "x-webhook-secret: local-webhook-secret" \
-  -d "{\"reference\":\"$REF\",\"status\":\"COMPLETED\",\"reason\":\"confirmation opérateur\"}"
-# → { "status": "COMPLETED", "statusHistory": [PENDING, COMPLETED] }
+  -d "{\"reference\":\"$REF\",\"reason\":\"confirmation opérateur\"}"
+# solde OK → { "status": "COMPLETED", ... } ; sinon → { "status": "FAILED", ... }
 
 # 9. Rejouer le webhook → 400 (paiement finalisé)
 curl -s -X POST http://localhost:3000/payments/webhook \
   -H "Content-Type: application/json" \
   -H "x-webhook-secret: local-webhook-secret" \
-  -d "{\"reference\":\"$REF\",\"status\":\"FAILED\"}"
+  -d "{\"reference\":\"$REF\"}"
 
 # 10. Consulter le paiement : statut + historique
 curl -s http://localhost:3000/payments/$REF \

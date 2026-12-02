@@ -41,8 +41,8 @@ export class PaymentsController {
       '🔒 Authorize (le payeur = utilisateur du JWT, pas de userId dans le body). ' +
       'Header **Idempotency-Key** obligatoire : ' +
       'même clé + mêmes params → même paiement ; params différents → **409**. ' +
-      'Débit plus tard via webhook COMPLETED. ' +
-      'Solde insuffisant : montant > solde, puis webhook COMPLETED → **400**.',
+      'Débit plus tard via webhook (solde suffisant → COMPLETED). ' +
+      'Solde insuffisant au webhook → **FAILED** sans débit.',
   })
   @ApiHeader({
     name: 'Idempotency-Key',
@@ -75,20 +75,17 @@ export class PaymentsController {
     description: 'Secret partagé (WEBHOOK_SECRET, défaut local)',
   })
   @ApiOperation({
-    summary: 'Webhook opérateur : transition de statut (débit si COMPLETED)',
+    summary: 'Webhook opérateur : settle du paiement (COMPLETED ou FAILED)',
     description:
       'Pas de JWT — seulement **x-webhook-secret** (`local-webhook-secret`). ' +
-      'Enchaînez PENDING → PROCESSING (optionnel) → COMPLETED pour débiter. ' +
-      'FAILED / CANCELLED finalisent sans débit. ' +
-      'Déjà finalisé → 400. Solde insuffisant au COMPLETED → 400, ' +
-      'statut et solde inchangés. Référence inconnue → 404.',
+      'Body : `reference` (+ `reason` optionnel) — **pas de champ status** : ' +
+      'le serveur décide. Solde suffisant → **COMPLETED** (débit) ; ' +
+      'sinon → **FAILED** (sans débit). ' +
+      'Déjà finalisé → 400. Référence inconnue → 404. ' +
+      'Les deux cas répondent **200**.',
   })
   webhook(@Body() dto: WebhookPaymentDto) {
-    return this.paymentsService.transition(
-      dto.reference,
-      dto.status,
-      dto.reason,
-    );
+    return this.paymentsService.settle(dto.reference, dto.reason);
   }
 
   @Get(':reference')

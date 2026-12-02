@@ -1,8 +1,7 @@
 import { ApiProperty, ApiPropertyOptional } from '@nestjs/swagger';
-import { IsEnum, IsNotEmpty, IsOptional, IsString } from 'class-validator';
-import { PaymentStatus } from '../enums';
+import { IsNotEmpty, IsOptional, IsString } from 'class-validator';
 
-// payload du retour opérateur simulé en local
+// payload du retour opérateur simulé en local — le statut est décidé côté serveur
 export class WebhookPaymentDto {
   @ApiProperty({
     example: 'PAY-A1B2C3D4',
@@ -11,15 +10,6 @@ export class WebhookPaymentDto {
   @IsString()
   @IsNotEmpty()
   reference: string;
-
-  @ApiProperty({
-    enum: PaymentStatus,
-    example: PaymentStatus.COMPLETED,
-    description:
-      'Nouveau statut. COMPLETED débite le solde. Transitions : PENDING→PROCESSING|COMPLETED|FAILED|CANCELLED ; PROCESSING→COMPLETED|FAILED|CANCELLED ; les statuts finaux ne changent plus (400).',
-  })
-  @IsEnum(PaymentStatus)
-  status: PaymentStatus;
 
   @ApiPropertyOptional({
     example: 'confirmation opérateur',

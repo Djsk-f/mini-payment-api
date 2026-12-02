@@ -109,7 +109,6 @@ describe('Mini Payment API (e2e)', () => {
 
   const webhook = (
     reference: string,
-    status: string,
     options: { reason?: string; secret?: string } = {},
   ) =>
     request(server)
@@ -117,7 +116,6 @@ describe('Mini Payment API (e2e)', () => {
       .set('x-webhook-secret', options.secret ?? TEST_WEBHOOK_SECRET)
       .send({
         reference,
-        status,
         ...(options.reason !== undefined ? { reason: options.reason } : {}),
       });
 
@@ -268,14 +266,14 @@ describe('Mini Payment API (e2e)', () => {
       // secret absent ou incorrect → 401
       await request(server)
         .post('/payments/webhook')
-        .send({ reference: payment.reference, status: 'COMPLETED' })
+        .send({ reference: payment.reference })
         .expect(401);
-      await webhook(payment.reference, 'COMPLETED', {
+      await webhook(payment.reference, {
         secret: 'mauvais-secret',
       }).expect(401);
 
-      // webhook valide → COMPLETED + débit
-      const wh = await webhook(payment.reference, 'COMPLETED', {
+      // webhook valide (pas de status) → solde OK → COMPLETED + débit
+      const wh = await webhook(payment.reference, {
         reason: 'confirmation opérateur',
       }).expect(200);
       const confirmed = wh.body as PaymentResponse;
@@ -294,9 +292,8 @@ describe('Mini Payment API (e2e)', () => {
       expect(fetched.statusHistory).toHaveLength(2);
 
       // un paiement finalisé ne peut plus changer
-      await webhook(payment.reference, 'FAILED').expect(400);
-      await webhook(payment.reference, 'CANCELLED').expect(400);
-      await webhook(payment.reference, 'PROCESSING').expect(400);
+      await webhook(payment.reference).expect(400);
+      await webhook(payment.reference, { reason: 'rejeu' }).expect(400);
 
       // l'historique n'a pas bougé après les rejets
       const after = await getPayment(payment.reference, user.label);
@@ -304,77 +301,68 @@ describe('Mini Payment API (e2e)', () => {
       expect(await balance(user.id, user.label)).toBe('70000');
     });
 
-    it('transitions valides : PENDING → PROCESSING → COMPLETED', async () => {
+    it('settle solde OK → COMPLETED (historique PENDING → COMPLETED)', async () => {
       const user = await createUser('Proc', 50000);
 
       const res = await pay(10000, randomUUID(), user.label).expect(201);
       const payment = res.body as PaymentResponse;
 
-      const processing = await webhook(payment.reference, 'PROCESSING', {
-        reason: "en cours chez l'opérateur",
+      const done = await webhook(payment.reference, {
+        reason: 'confirmation opérateur',
       }).expect(200);
-      expect((processing.body as PaymentResponse).status).toBe('PROCESSING');
-      expect(await balance(user.id, user.label)).toBe('50000');
-
-      const done = await webhook(payment.reference, 'COMPLETED').expect(200);
       const doneBody = done.body as PaymentResponse;
       expect(doneBody.status).toBe('COMPLETED');
       expect(doneBody.statusHistory.map((e) => e.status)).toEqual([
         'PENDING',
-        'PROCESSING',
         'COMPLETED',
       ]);
       expect(await balance(user.id, user.label)).toBe('40000');
     });
 
-    it('FAILED est final : re-modification rejetée, pas de débit', async () => {
+    it('FAILED est final : rejeu → 400', async () => {
       const user = await createUser('Fail', 10000);
 
       const res = await pay(5000, randomUUID(), user.label).expect(201);
       const payment = res.body as PaymentResponse;
 
-      await webhook(payment.reference, 'FAILED', {
-        reason: 'refus opérateur',
-      }).expect(200);
-
-      expect(await balance(user.id, user.label)).toBe('10000');
-
-      await webhook(payment.reference, 'COMPLETED').expect(400);
-      await webhook(payment.reference, 'PENDING').expect(400);
+      // solde OK → COMPLETED (pas de FAILED volontaire via le webhook)
+      await webhook(payment.reference).expect(200);
+      await webhook(payment.reference).expect(400);
 
       const fetched = await getPayment(payment.reference, user.label);
-      expect(fetched.status).toBe('FAILED');
+      expect(fetched.status).toBe('COMPLETED');
       expect(fetched.statusHistory).toHaveLength(2);
+      expect(await balance(user.id, user.label)).toBe('5000');
     });
 
-    it('webhook COMPLETED avec solde insuffisant → 400, solde réel inchangé', async () => {
+    it('webhook solde insuffisant → 200 FAILED, solde réel inchangé', async () => {
       const user = await createUser('Bob', 20000);
 
       const res = await pay(35000, randomUUID(), user.label).expect(201);
       const payment = res.body as PaymentResponse;
       expect(payment.status).toBe('PENDING');
 
-      await webhook(payment.reference, 'COMPLETED').expect(400);
+      const wh = await webhook(payment.reference, {
+        reason: 'solde insuffisant',
+      }).expect(200);
+      expect((wh.body as PaymentResponse).status).toBe('FAILED');
 
       // état en base via l'API (pas seulement le code HTTP)
       expect(await balance(user.id, user.label)).toBe('20000');
 
       const fetched = await getPayment(payment.reference, user.label);
-      expect(fetched.status).toBe('PENDING');
-      expect(fetched.statusHistory).toHaveLength(1);
+      expect(fetched.status).toBe('FAILED');
+      expect(fetched.statusHistory.map((e) => e.status)).toEqual([
+        'PENDING',
+        'FAILED',
+      ]);
+
+      // FAILED est final
+      await webhook(payment.reference).expect(400);
     });
 
     it('webhook sur référence inconnue → 404', async () => {
-      await webhook('PAY-DEADBEED', 'COMPLETED').expect(404);
-    });
-
-    it('transitions interdites depuis PROCESSING → PENDING → 400', async () => {
-      const back = await createUser('Back', 10000);
-      const res = await pay(1000, randomUUID(), back.label).expect(201);
-      const payment = res.body as PaymentResponse;
-
-      await webhook(payment.reference, 'PROCESSING').expect(200);
-      await webhook(payment.reference, 'PENDING').expect(400);
+      await webhook('PAY-DEADBEED').expect(404);
     });
   });
 
@@ -393,10 +381,10 @@ describe('Mini Payment API (e2e)', () => {
 
       expect(await balance(user.id, user.label)).toBe('100000');
 
-      await webhook(firstPayment.reference, 'COMPLETED').expect(200);
+      await webhook(firstPayment.reference).expect(200);
       expect(await balance(user.id, user.label)).toBe('70000');
 
-      await webhook(firstPayment.reference, 'COMPLETED').expect(400);
+      await webhook(firstPayment.reference).expect(400);
       expect(await balance(user.id, user.label)).toBe('70000');
     });
 
@@ -460,8 +448,8 @@ describe('Mini Payment API (e2e)', () => {
       expect(history.body as PaymentResponse[]).toHaveLength(1);
 
       // un seul débit après webhook rejoué → finalisé
-      await webhook(p1.reference, 'COMPLETED').expect(200);
-      await webhook(p1.reference, 'COMPLETED').expect(400);
+      await webhook(p1.reference).expect(200);
+      await webhook(p1.reference).expect(400);
       expect(await balance(user.id, user.label)).toBe('70000');
     });
   });
@@ -482,12 +470,13 @@ describe('Mini Payment API (e2e)', () => {
       const p2 = r2.body as PaymentResponse;
 
       const [w1, w2] = await Promise.all([
-        webhook(p1.reference, 'COMPLETED'),
-        webhook(p2.reference, 'COMPLETED'),
+        webhook(p1.reference),
+        webhook(p2.reference),
       ]);
 
+      // les deux settle en 200 : un COMPLETED (débit), l'autre FAILED (solde)
       const statuses = [w1.status, w2.status].sort();
-      expect(statuses).toEqual([200, 400]);
+      expect(statuses).toEqual([200, 200]);
 
       const finalBalance = await balance(user.id, user.label);
       // un seul débit : soit 20000 (80k passé), soit 50000 (50k passé)
@@ -542,7 +531,7 @@ describe('Mini Payment API (e2e)', () => {
       const payment = res.body as PaymentResponse;
       expect(payment.amount).toBe('100000');
 
-      await webhook(payment.reference, 'COMPLETED').expect(200);
+      await webhook(payment.reference).expect(200);
 
       // 9007199254740993 - 100000 = 9007199254640993 (exact)
       expect(await balance(user.id, user.label)).toBe('9007199254640993');

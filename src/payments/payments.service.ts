@@ -14,28 +14,12 @@ import { CreatePaymentDto } from './dto/create-payment.dto';
 import { Payment, PaymentStatusEntry } from './entities/payment.entity';
 import { PaymentStatus } from './enums';
 
-// machine à états : cibles autorisées depuis chaque statut
-const TRANSITIONS: Record<PaymentStatus, readonly PaymentStatus[]> = {
-  [PaymentStatus.PENDING]: [
-    PaymentStatus.PROCESSING,
-    PaymentStatus.COMPLETED,
-    PaymentStatus.FAILED,
-    PaymentStatus.CANCELLED,
-  ],
-  [PaymentStatus.PROCESSING]: [
-    PaymentStatus.COMPLETED,
-    PaymentStatus.FAILED,
-    PaymentStatus.CANCELLED,
-  ],
-  [PaymentStatus.COMPLETED]: [],
-  [PaymentStatus.FAILED]: [],
-  [PaymentStatus.CANCELLED]: [],
-};
-
-// un statut est final quand aucune transition n'en sort
-const FINAL_STATUSES: readonly PaymentStatus[] = (
-  Object.values(PaymentStatus) as PaymentStatus[]
-).filter((status) => TRANSITIONS[status].length === 0);
+// statuts finaux : plus aucune transition possible
+const FINAL_STATUSES: readonly PaymentStatus[] = [
+  PaymentStatus.COMPLETED,
+  PaymentStatus.FAILED,
+  PaymentStatus.CANCELLED,
+];
 
 function statusEntry(
   status: PaymentStatus,
@@ -141,12 +125,9 @@ export class PaymentsService {
     }
   }
 
-  // machine à états : valide la transition, débite si COMPLETED, journalise
-  async transition(
-    reference: string,
-    next: PaymentStatus,
-    reason?: string,
-  ): Promise<Payment> {
+  // retour opérateur : le statut est DÉCIDÉ ICI — pas de champ status en entrée
+  // solde suffisant → COMPLETED (débit) ; sinon → FAILED (sans débit)
+  async settle(reference: string, reason?: string): Promise<Payment> {
     try {
       return await this.withTransaction(async (manager) => {
         // verrou sur la ligne paiement : deux webhooks concurrents sont sérialisés
@@ -156,11 +137,30 @@ export class PaymentsService {
         });
         if (!payment) throw new NotFoundException('Paiement introuvable');
 
-        this.assertTransitionAllowed(payment.status, next);
+        if (FINAL_STATUSES.includes(payment.status)) {
+          throw new BadRequestException(
+            `Paiement déjà finalisé (${payment.status}) : transition impossible`,
+          );
+        }
 
-        // le débit n'a lieu qu'au moment de la confirmation opérateur
-        if (next === PaymentStatus.COMPLETED) {
-          await this.debitUser(manager, payment);
+        const user = await manager.findOne(User, {
+          where: { id: payment.userId },
+          lock: { mode: 'pessimistic_write' },
+        });
+        if (!user) throw new NotFoundException('Utilisateur introuvable');
+
+        const balance = BigInt(user.balance);
+        const amount = BigInt(payment.amount);
+        const canDebit = balance >= amount;
+        const next = canDebit ? PaymentStatus.COMPLETED : PaymentStatus.FAILED;
+
+        if (canDebit) {
+          user.balance = (balance - amount).toString();
+          await manager.save(user);
+        } else {
+          this.logger.warn(
+            `solde insuffisant → FAILED: ref=${payment.reference} solde=${user.balance} montant=${payment.amount}`,
+          );
         }
 
         const previous = payment.status;
@@ -172,7 +172,7 @@ export class PaymentsService {
         await manager.save(payment);
 
         this.logger.log(
-          `transition: ${reference} ${previous} → ${next}${reason ? ` (${reason})` : ''}`,
+          `settle: ${reference} ${previous} → ${next}${reason ? ` (${reason})` : ''}`,
         );
         return payment;
       });
@@ -180,7 +180,7 @@ export class PaymentsService {
       if (!(
         err instanceof NotFoundException || err instanceof BadRequestException
       )) {
-        this.logger.error(`rollback transition: ${(err as Error).message}`);
+        this.logger.error(`rollback settle: ${(err as Error).message}`);
       }
       throw err;
     }
@@ -199,41 +199,6 @@ export class PaymentsService {
       where: { userId },
       order: { createdAt: 'DESC' },
     });
-  }
-
-  private assertTransitionAllowed(
-    from: PaymentStatus,
-    to: PaymentStatus,
-  ): void {
-    if (TRANSITIONS[from].includes(to)) return;
-    if (FINAL_STATUSES.includes(from)) {
-      throw new BadRequestException(
-        `Paiement déjà finalisé (${from}) : transition impossible`,
-      );
-    }
-    throw new BadRequestException(`Transition ${from} → ${to} non autorisée`);
-  }
-
-  // BigInt : aucune perte de précision sur les comparaisons/additions
-  private async debitUser(
-    manager: EntityManager,
-    payment: Payment,
-  ): Promise<void> {
-    const user = await manager.findOne(User, {
-      where: { id: payment.userId },
-      lock: { mode: 'pessimistic_write' },
-    });
-    if (!user) throw new NotFoundException('Utilisateur introuvable');
-    const balance = BigInt(user.balance);
-    const amount = BigInt(payment.amount);
-    if (balance < amount) {
-      this.logger.warn(
-        `solde insuffisant à la confirmation: ref=${payment.reference} solde=${user.balance} montant=${payment.amount}`,
-      );
-      throw new BadRequestException('Solde insuffisant');
-    }
-    user.balance = (balance - amount).toString();
-    await manager.save(user);
   }
 
   // connect/start dans le try : toute erreur avant commit → rollback si actif,

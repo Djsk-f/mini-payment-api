@@ -148,14 +148,12 @@ test.describe('Parcours paiement de bout en bout', () => {
 
   const webhook = (
     reference: string,
-    status: string,
     options: { reason?: string; secret?: string } = {},
   ) =>
     api.post('/payments/webhook', {
       headers: { 'x-webhook-secret': options.secret ?? TEST_WEBHOOK_SECRET },
       data: {
         reference,
-        status,
         ...(options.reason !== undefined ? { reason: options.reason } : {}),
       },
     });
@@ -189,7 +187,7 @@ test.describe('Parcours paiement de bout en bout', () => {
     expect(body.accessToken).not.toBe(token);
   });
 
-  test('Scénario A : création PENDING → webhook COMPLETED → historique → rejet', async () => {
+  test('Scénario A : création PENDING → webhook settle COMPLETED → historique → rejet', async () => {
     const user = await createUser('PW Alice', 100000);
 
     const res = await pay(30000, randomUUID(), user.label, {
@@ -207,12 +205,12 @@ test.describe('Parcours paiement de bout en bout', () => {
 
     // webhook sans secret → 401
     const noSecret = await api.post('/payments/webhook', {
-      data: { reference: payment.reference, status: 'COMPLETED' },
+      data: { reference: payment.reference },
     });
     expect(noSecret.status()).toBe(401);
 
-    // webhook valide → COMPLETED + débit
-    const wh = await webhook(payment.reference, 'COMPLETED', {
+    // webhook valide (pas de status) → solde OK → COMPLETED + débit
+    const wh = await webhook(payment.reference, {
       reason: 'confirmation opérateur',
     });
     expect(wh.status()).toBe(200);
@@ -229,15 +227,15 @@ test.describe('Parcours paiement de bout en bout', () => {
       'COMPLETED',
     ]);
 
-    // paiement finalisé : toute re-modification est rejetée
-    const rework = await webhook(payment.reference, 'FAILED');
+    // paiement finalisé : rejeu rejeté
+    const rework = await webhook(payment.reference);
     expect(rework.status()).toBe(400);
     const still = await getPayment(payment.reference, user.label);
     expect(still.statusHistory).toHaveLength(2);
     expect(await balance(user.id, user.label)).toBe('70000');
   });
 
-  test('Scénario B : solde insuffisant au webhook → 400, solde réel inchangé', async () => {
+  test('Scénario B : solde insuffisant au webhook → 200 FAILED, solde inchangé', async () => {
     const user = await createUser('PW Bob', 20000);
 
     const res = await pay(35000, randomUUID(), user.label);
@@ -245,13 +243,14 @@ test.describe('Parcours paiement de bout en bout', () => {
     const payment = await readJson<PaymentResponse>(res);
     expect(payment.status).toBe('PENDING');
 
-    const wh = await webhook(payment.reference, 'COMPLETED');
-    expect(wh.status()).toBe(400);
+    const wh = await webhook(payment.reference);
+    expect(wh.status()).toBe(200);
+    expect((await readJson<PaymentResponse>(wh)).status).toBe('FAILED');
 
     expect(await balance(user.id, user.label)).toBe('20000');
     const fetched = await getPayment(payment.reference, user.label);
-    expect(fetched.status).toBe('PENDING');
-    expect(fetched.statusHistory).toHaveLength(1);
+    expect(fetched.status).toBe('FAILED');
+    expect(fetched.statusHistory).toHaveLength(2);
   });
 
   test('Scénario C : même Idempotency-Key → un seul débit après webhook', async () => {
@@ -269,12 +268,12 @@ test.describe('Parcours paiement de bout en bout', () => {
 
     expect(await balance(user.id, user.label)).toBe('100000');
 
-    const wh = await webhook(firstPayment.reference, 'COMPLETED');
+    const wh = await webhook(firstPayment.reference);
     expect(wh.status()).toBe(200);
     expect(await balance(user.id, user.label)).toBe('70000');
 
     // webhook rejoué → finalisé
-    const replay = await webhook(firstPayment.reference, 'COMPLETED');
+    const replay = await webhook(firstPayment.reference);
     expect(replay.status()).toBe(400);
     expect(await balance(user.id, user.label)).toBe('70000');
   });
@@ -332,12 +331,13 @@ test.describe('Parcours paiement de bout en bout', () => {
     const p2 = await readJson<PaymentResponse>(r2);
 
     const [w1, w2] = await Promise.all([
-      webhook(p1.reference, 'COMPLETED'),
-      webhook(p2.reference, 'COMPLETED'),
+      webhook(p1.reference),
+      webhook(p2.reference),
     ]);
 
+    // les deux settle en 200 : un COMPLETED, l'autre FAILED (solde)
     const statuses = [w1.status(), w2.status()].sort();
-    expect(statuses).toEqual([200, 400]);
+    expect(statuses).toEqual([200, 200]);
 
     const finalBalance = await balance(user.id, user.label);
     expect(['20000', '50000']).toContain(finalBalance);
@@ -370,7 +370,7 @@ test.describe('Parcours paiement de bout en bout', () => {
     const payment = await readJson<PaymentResponse>(res);
     expect(payment.amount).toBe('100000');
 
-    const wh = await webhook(payment.reference, 'COMPLETED');
+    const wh = await webhook(payment.reference);
     expect(wh.status()).toBe(200);
 
     expect(await balance(user.id, user.label)).toBe('9007199254640993');
@@ -385,7 +385,7 @@ test.describe('Parcours paiement de bout en bout', () => {
     const bobPayment = await readJson<PaymentResponse>(payRes);
 
     // débit réel via webhook pour vérifier l'état en base
-    const wh = await webhook(bobPayment.reference, 'COMPLETED');
+    const wh = await webhook(bobPayment.reference);
     expect(wh.status()).toBe(200);
 
     // Alice ne voit ni solde, ni historique, ni paiement de Bob
